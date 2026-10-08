@@ -4,16 +4,16 @@ on:
     branches:
       # For branches, better to list them explicitly than regexp include.
       # Older branches are triggered using workflows present there
-      - main
-permissions: {}
+      - main-internal
+permissions: read-all
 
 jobs:
   # General job notes: we DON'T want to cancel any previous runs, especially in the case of a "back to snapshots" build right after a release push
   # We specify the ubuntu version to minimize the chances we have to deal with a migration during a release
   prepare:
-    # Notes on prepare: this job has no access to secrets, only github token and Develocity access key. As a result, all non-core actions are centralized here
+    # Notes on prepare: this job has no access to secrets, only github token. As a result, all non-core actions are centralized here
     # This includes the tagging and drafting of release notes. Still, when possible we favor plain run of gradle tasks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-2-8-usw1
     strategy:
       fail-fast: false
       matrix:
@@ -68,28 +68,32 @@ jobs:
         # All jobs share one cache entry, which only the integration job writes: its tests
         # compile the reactor-core tests, so it downloads what the core jobs need and more.
         cache-read-only: ${{ matrix.test-type.type != 'integration' }}
-    - name: configure gradle properties
-      run: |
-        mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
-        echo 'systemProp.user.name=spring-builds+github' >> ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties
     - name: interpret version
+      env:
+        COMMERCIAL_REPO_USERNAME: ${{secrets.COMMERCIAL_ARTIFACTORY_USERNAME}}
+        COMMERCIAL_REPO_PASSWORD: ${{secrets.COMMERCIAL_ARTIFACTORY_PASSWORD}}
+        COMMERCIAL_RELEASE_REPO_URL: ${{vars.COMMERCIAL_RELEASE_REPO_URL}}
+        COMMERCIAL_SNAPSHOT_REPO_URL: ${{vars.COMMERCIAL_SNAPSHOT_REPO_URL}}
       id: version
       #we only run the qualifyVersionGha task so that no other console printing can hijack this step's output
       #output: versionType, fullVersion
       #fails if versionType is BAD, which interrupts the workflow
       run: ./gradlew qualifyVersionGha --no-build-cache
     - name: run checks
-      id: checks
       env:
-        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
+        COMMERCIAL_REPO_USERNAME: ${{secrets.COMMERCIAL_ARTIFACTORY_USERNAME}}
+        COMMERCIAL_REPO_PASSWORD: ${{secrets.COMMERCIAL_ARTIFACTORY_PASSWORD}}
+        COMMERCIAL_RELEASE_REPO_URL: ${{vars.COMMERCIAL_RELEASE_REPO_URL}}
+        COMMERCIAL_SNAPSHOT_REPO_URL: ${{vars.COMMERCIAL_SNAPSHOT_REPO_URL}}
         # milestones and releases are built from scratch, without reusing cached task outputs
         BUILD_CACHE_FLAG: ${{ steps.version.outputs.versionType == 'SNAPSHOT' && '--build-cache' || '--no-build-cache' }}
+      id: checks
       run: ./gradlew ${{ matrix.test-type.arguments }} "$BUILD_CACHE_FLAG"
 
   #deploy the snapshot artifacts to Artifactory
   deploySnapshot:
     name: deploySnapshot
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-2-8-usw1
     needs: [prepare]
     if: needs.prepare.outputs.versionType == 'SNAPSHOT'
     environment: snapshots
@@ -123,17 +127,16 @@ jobs:
       with:
         cache-provider: basic
         cache-read-only: true
-    - name: configure gradle properties
-      run: |
-        mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
-        echo 'systemProp.user.name=spring-builds+github' >> ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties
     - name: deploy
       env:
-        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-        ORG_GRADLE_PROJECT_artifactory_publish_username: ${{secrets.ARTIFACTORY_SNAPSHOT_USERNAME}}
-        ORG_GRADLE_PROJECT_artifactory_publish_password: ${{secrets.ARTIFACTORY_PASSWORD}}
+        COMMERCIAL_REPO_USERNAME: ${{secrets.COMMERCIAL_ARTIFACTORY_USERNAME}}
+        COMMERCIAL_REPO_PASSWORD: ${{secrets.COMMERCIAL_ARTIFACTORY_PASSWORD}}
+        COMMERCIAL_RELEASE_REPO_URL: ${{vars.COMMERCIAL_RELEASE_REPO_URL}}
+        COMMERCIAL_SNAPSHOT_REPO_URL: ${{vars.COMMERCIAL_SNAPSHOT_REPO_URL}}
+        ORG_GRADLE_PROJECT_artifactory_publish_username: ${{secrets.COMMERCIAL_ARTIFACTORY_USERNAME}}
+        ORG_GRADLE_PROJECT_artifactory_publish_password: ${{secrets.COMMERCIAL_ARTIFACTORY_PASSWORD}}
       run: |
-          ./gradlew artifactoryPublish -Partifactory_publish_contextUrl=https://repo.spring.io -Partifactory_publish_repoKey=libs-snapshot-local
+          ./gradlew -Dorg.gradle.parallel=false assemble artifactoryPublish -x :docs:antora -Partifactory_publish_contextUrl=https://usw1.packages.broadcom.com -Partifactory_publish_repoKey=spring-enterprise-maven-dev-local
 
 # For Gradle configuration of signing, see https://docs.gradle.org/current/userguide/signing_plugin.html#sec:in-memory-keys
 # publishMavenJavaPublicationToSonatypeRepository only sends to a staging repository

@@ -62,7 +62,7 @@ static def qualifyVersion(String v) {
 	if (qualifier.size() == 0) return "RELEASE" //new scheme
 	if (qualifier == "RELEASE") return "RELEASE" //old scheme
 	if (qualifier.matches("(?:M|RC)\\d+")) return "MILESTONE"
-	if (qualifier == "SNAPSHOT" || qualifier == "BUILD-SNAPSHOT") return "SNAPSHOT"
+	if (qualifier == "SNAPSHOT" || qualifier == "BUILD-SNAPSHOT" || qualifier == "INTERNAL-SNAPSHOT") return "SNAPSHOT"
 
 	return "BAD"
 }
