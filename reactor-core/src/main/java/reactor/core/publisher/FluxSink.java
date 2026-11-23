@@ -110,6 +110,11 @@ public interface FluxSink<T> {
 	 * or {@link Flux#push(java.util.function.Consumer, FluxSink.OverflowStrategy)},
 	 * the consumer is invoked with an initial request of {@code Long.MAX_VALUE} when this method
 	 * is invoked.
+	 * <p>
+	 * For push/pull sinks, a request racing with cancellation can invoke the consumer
+	 * concurrently with or after the {@link #onCancel(Disposable)} and
+	 * {@link #onDispose(Disposable)} callbacks. If the consumer throws, the sink
+	 * terminates with that error, or the error is dropped if the sink is cancelled.
 	 *
 	 * @param consumer the consumer to invoke on each request
 	 * @return {@link FluxSink} with a consumer that is notified of requests

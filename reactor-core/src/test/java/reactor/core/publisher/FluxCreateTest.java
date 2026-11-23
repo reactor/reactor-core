@@ -44,6 +44,7 @@ import reactor.test.util.RaceTestUtils;
 import reactor.util.context.Context;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.fail;
 
 class FluxCreateTest {
@@ -1545,6 +1546,92 @@ class FluxCreateTest {
 			}
 		}
 		assertThat(failed).as("failed").isZero();
+	}
+
+	@ParameterizedTestWithName
+	@EnumSource(OverflowStrategy.class)
+	void onRequestConsumerErrorTerminatesSink(OverflowStrategy overflowStrategy) {
+		AtomicBoolean disposed = new AtomicBoolean();
+		AtomicReference<Subscription> upstream = new AtomicReference<>();
+		AtomicReference<Throwable> error = new AtomicReference<>();
+
+		Flux.create(sink -> sink.onDispose(() -> disposed.set(true))
+		                        .onRequest(n -> {
+			                        throw new IllegalStateException("boom");
+		                        }),
+				overflowStrategy)
+		    .subscribe(new BaseSubscriber<Object>() {
+			    @Override
+			    protected void hookOnSubscribe(Subscription s) {
+				    upstream.set(s);
+			    }
+
+			    @Override
+			    protected void hookOnError(Throwable throwable) {
+				    error.set(throwable);
+			    }
+		    });
+
+		assertThatCode(() -> upstream.get().request(1)).as("request").doesNotThrowAnyException();
+		assertThat(error.get()).as("error").hasMessage("boom");
+		assertThat(disposed).as("disposed").isTrue();
+	}
+
+	@Test
+	void onRequestConsumerErrorFromDrainLoopIsDelivered() {
+		AtomicInteger requests = new AtomicInteger();
+		Flux<Integer> source = Flux.create(sink -> sink.onRequest(n -> {
+			if (requests.incrementAndGet() > 1) {
+				throw new IllegalStateException("boom");
+			}
+			for (int i = 0; i < n; i++) {
+				sink.next(i);
+			}
+		}));
+
+		// publishOn replenishes from its drain loop after 3 of its 4 prefetched values
+		StepVerifier.create(source.publishOn(Schedulers.single(), 4))
+		            .expectNext(0, 1, 2, 3)
+		            .expectErrorMessage("boom")
+		            .verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void onRequestConsumerErrorAfterCancelIsDropped() {
+		Hooks.onErrorDropped(e -> {});
+		try {
+			for (int i = 0; i < 10_000; i++) {
+				AtomicBoolean disposed = new AtomicBoolean();
+				AtomicReference<Subscription> upstream = new AtomicReference<>();
+				AtomicReference<Throwable> error = new AtomicReference<>();
+
+				Flux.create(sink -> sink.onDispose(() -> disposed.set(true))
+				                        .onRequest(n -> {
+					                        if (disposed.get()) {
+						                        throw new IllegalStateException("disposed");
+					                        }
+				                        }))
+				    .subscribe(new BaseSubscriber<Object>() {
+					    @Override
+					    protected void hookOnSubscribe(Subscription s) {
+						    upstream.set(s);
+					    }
+
+					    @Override
+					    protected void hookOnError(Throwable throwable) {
+						    error.set(throwable);
+					    }
+				    });
+
+				Subscription s = upstream.get();
+				RaceTestUtils.race(s::cancel, () -> s.request(1));
+
+				assertThat(error).as("error delivered in round %s", i).hasValue(null);
+			}
+		}
+		finally {
+			Hooks.resetOnErrorDropped();
+		}
 	}
 
 	@ParameterizedTestWithName
