@@ -924,4 +924,43 @@ class BoundedElasticThreadPerTaskSchedulerTest {
 		Assertions.assertThat(interrupted.get()).isFalse();
 		Assertions.assertThat(Thread.interrupted()).isFalse();
 	}
+
+	// see https://github.com/reactor/reactor-core/issues/4519
+	@Test
+	public void repeatedWorkerDisposeDoesNotClearLiveSubscriptionsTasks() throws InterruptedException {
+		BoundedElasticThreadPerTaskScheduler scheduler = newScheduler(1, 256);
+		scheduler.init();
+
+		Scheduler.Worker disposedWorker = scheduler.createWorker();
+		Scheduler.Worker liveWorker = scheduler.createWorker();
+
+		CountDownLatch liveTaskRunning = new CountDownLatch(1);
+		CountDownLatch liveTaskCanFinish = new CountDownLatch(1);
+		AtomicBoolean liveTaskCompleted = new AtomicBoolean();
+
+		Disposable liveTask = liveWorker.schedule(() -> {
+			liveTaskRunning.countDown();
+			try {
+				liveTaskCanFinish.await(5, TimeUnit.SECONDS);
+				liveTaskCompleted.set(true);
+			}
+			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		});
+
+		Assertions.assertThat(liveTaskRunning.await(5, TimeUnit.SECONDS)).isTrue();
+
+		// Disposing the same worker twice used to release the shared executor twice,
+		// driving its reference count to zero and clearing queued tasks of live workers.
+		disposedWorker.dispose();
+		disposedWorker.dispose();
+
+		liveTaskCanFinish.countDown();
+
+		Assertions.assertThat(liveTaskCompleted.get()).isTrue();
+		Assertions.assertThat(liveTask.isDisposed()).isTrue();
+
+		liveWorker.dispose();
+	}
 }

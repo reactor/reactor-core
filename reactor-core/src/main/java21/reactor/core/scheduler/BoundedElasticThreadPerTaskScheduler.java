@@ -31,6 +31,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -1329,6 +1330,7 @@ final class BoundedElasticThreadPerTaskScheduler
 
 		final Composite                       disposables;
 		final SequentialThreadPerTaskExecutor executor;
+		final AtomicBoolean                   executorReleased = new AtomicBoolean();
 
 		SingleThreadExecutorWorker(SequentialThreadPerTaskExecutor executor) {
 			this.executor = executor;
@@ -1338,7 +1340,13 @@ final class BoundedElasticThreadPerTaskScheduler
 		@Override
 		public void dispose() {
 			disposables.dispose();
-			executor.release();
+			// The same worker can be disposed more than once (e.g. through a cancellation
+			// path and then a terminal cleanup). Releasing the shared executor on every
+			// call would decrement its reference count too many times and let
+			// clearAllTask() drop tasks still owned by live subscriptions.
+			if (executorReleased.compareAndSet(false, true)) {
+				executor.release();
+			}
 		}
 
 		@Override
