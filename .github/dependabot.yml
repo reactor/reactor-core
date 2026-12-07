@@ -17,9 +17,11 @@ updates:
       - dependency-name: "com.google.code.findbugs:jsr305"
       # Micrometer is updated manually
       - dependency-name: "io.micrometer:*"
-      # Benchmark baselines (reactor-core, reactor-core-micrometer) are updated manually on release
+      # Benchmark baselines (reactor-core, reactor-core-micrometer, reactor-extra)
+      # are updated manually on release
       - dependency-name: "io.projectreactor:reactor-core"
       - dependency-name: "io.projectreactor:reactor-core-micrometer"
+      - dependency-name: "io.projectreactor.addons:*"
       # SLF4J: don't upgrade to v2
       - dependency-name: "org.slf4j:slf4j-api"
         versions:
