@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2022 VMware Inc. or its affiliates, All Rights Reserved.
+ * Copyright (c) 2016-2026 VMware Inc. or its affiliates, All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,12 +19,18 @@ package reactor.core.publisher;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.reactivestreams.Publisher;
+import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 
 import reactor.core.CoreSubscriber;
@@ -486,5 +492,72 @@ public class  FluxConcatMapTest extends AbstractFluxConcatMapTest {
 		            .expectErrorMessage("boom")
 		            .verifyThenAssertThat()
 		            .hasDiscardedExactly(1);
+	}
+
+	@Test
+	public void discardImmediateInnerNextRacingWithOnError() throws Exception {
+		Sinks.Many<Integer> outer = Sinks.many().unicast().onBackpressureBuffer();
+		AtomicReference<Subscriber<? super String>> innerSubscriber = new AtomicReference<>();
+		Publisher<String> inner = s -> {
+			innerSubscriber.set(s);
+			s.onSubscribe(Operators.emptySubscription());
+		};
+
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		CountDownLatch inOnError = new CountDownLatch(1);
+		CountDownLatch releaseOnError = new CountDownLatch(1);
+
+		outer.asFlux()
+			.concatMap(i -> inner, testBasePrefetchValue())
+			.doOnDiscard(Object.class, discarded::add)
+			.subscribe(new BaseSubscriber<String>() {
+				@Override
+				protected void hookOnError(Throwable throwable) {
+					inOnError.countDown();
+					try {
+						releaseOnError.await(5, TimeUnit.SECONDS);
+					}
+					catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			});
+
+		outer.emitNext(1, FAIL_FAST);
+
+		Thread terminating = new Thread(() -> outer.emitError(new IllegalStateException("boom"), FAIL_FAST));
+		terminating.start();
+		assertThat(inOnError.await(5, TimeUnit.SECONDS)).isTrue();
+
+		innerSubscriber.get().onNext("pooled-buffer");
+		releaseOnError.countDown();
+		terminating.join(5_000);
+
+		assertThat(discarded).containsExactly("pooled-buffer");
+	}
+
+	@Test
+	public void discardImmediateScalarUnboundedRacingWithOnError() {
+		AtomicReference<Subscriber<? super Integer>> outerSubscriber = new AtomicReference<>();
+		Publisher<Integer> outer = s -> {
+			outerSubscriber.set(s);
+			s.onSubscribe(Operators.emptySubscription());
+		};
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		AssertSubscriber<String> subscriber = new AssertSubscriber<>(
+			Context.of(Hooks.KEY_ON_DISCARD, (Consumer<?>) discarded::add));
+
+		Flux.from(outer)
+			.concatMap(i -> Mono.fromCallable(() -> {
+				outerSubscriber.get().onError(new IllegalStateException("boom"));
+				return "scalar-value";
+			}), testBasePrefetchValue())
+			.subscribe(subscriber);
+
+		outerSubscriber.get().onNext(1);
+
+		subscriber.assertNoValues()
+			.assertErrorMessage("boom");
+		assertThat(discarded).containsExactly("scalar-value");
 	}
 }
