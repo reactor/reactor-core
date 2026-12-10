@@ -146,6 +146,16 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 		static final AtomicIntegerFieldUpdater<PublishOnSubscriber> DISCARD_GUARD =
 				AtomicIntegerFieldUpdater.newUpdater(PublishOnSubscriber.class, "discardGuard");
 
+		static final int DRAIN_IDLE = 0;
+		static final int DRAIN_SCHEDULED = 1;
+		static final int DRAIN_RUNNING = 2;
+		static final int DRAIN_DISCARDED = 3;
+
+		volatile int drainGuard;
+		@SuppressWarnings("rawtypes")
+		static final AtomicIntegerFieldUpdater<PublishOnSubscriber> DRAIN_GUARD =
+				AtomicIntegerFieldUpdater.newUpdater(PublishOnSubscriber.class, "drainGuard");
+
 		volatile long requested;
 		@SuppressWarnings("rawtypes")
 		static final AtomicLongFieldUpdater<PublishOnSubscriber> REQUESTED =
@@ -280,14 +290,66 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 			worker.dispose();
 
 			if (WIP.getAndIncrement(this) == 0) {
-				if (sourceMode == ASYNC) {
-					// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
-					queue.clear();
+				// no drain is scheduled or running, so nobody else will discard the queue
+				DRAIN_GUARD.lazySet(this, DRAIN_DISCARDED);
+				discardQueueOnCancel();
+				return;
+			}
+
+			// WIP is non-zero both while a drain is running and while a drain task is
+			// merely scheduled (not yet started). Disposing the worker above cancels a
+			// scheduled-but-not-started task, so such a drain will never run and would
+			// never discard the queue. Seize discard ownership from it via drainGuard;
+			// a drain that did start (DRAIN_RUNNING) sees cancelled and discards itself.
+			if (DRAIN_GUARD.compareAndSet(this, DRAIN_SCHEDULED, DRAIN_DISCARDED) ||
+					DRAIN_GUARD.compareAndSet(this, DRAIN_IDLE, DRAIN_DISCARDED)) {
+				discardQueueOnCancel();
+			}
+		}
+
+		void discardQueueOnCancel() {
+			if (actual.currentContext() == null) {
+				// cancel raced onSubscribe (downstream not yet wired with a context):
+				// fall back to a plain clear, discarding itself is impossible without context
+				queue.clear();
+				return;
+			}
+			if (sourceMode == ASYNC) {
+				// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
+				queue.clear();
+			}
+			else if (outputFused) {
+				// We are the holder of the queue, but we still have to perform discarding under the guarded block
+				// to prevent any racing done by downstream. The drain never started (ownership seized
+				// above), so there is no racing drain loop consuming from the queue.
+				this.clear();
+			}
+			else {
+				// discard MUST be happening only and only if there is no racing on elements consumption,
+				// which is guaranteed by drainGuard ownership here in case non-fused output
+				Operators.onDiscardQueueWithClear(queue, actual.currentContext(), null);
+			}
+		}
+
+		/**
+		 * Re-acquires drain ownership ({@code DRAIN_RUNNING}) after yielding it at the
+		 * missed-count exit gate, so a racing {@code cancel()} or a freshly scheduled
+		 * drain task cannot both poll the queue concurrently.
+		 *
+		 * @return false if cancel seized discard ownership in the meantime (DRAIN_DISCARDED),
+		 *         in which case the caller must stop polling the queue immediately
+		 */
+		boolean acquireRunning() {
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_RUNNING) {
+					return true;
 				}
-				else if (!outputFused) {
-					// discard MUST be happening only and only if there is no racing on elements consumption
-					// which is guaranteed by the WIP guard here in case non-fused output
-					Operators.onDiscardQueueWithClear(queue, actual.currentContext(), null);
+				if (dg == DRAIN_DISCARDED) {
+					return false;
+				}
+				if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_RUNNING)) {
+					return true;
 				}
 			}
 		}
@@ -310,10 +372,51 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				return;
 			}
 
+			// claim the drain slot before releasing the task to the worker: a cancel that
+			// arrives while the task is merely scheduled must be able to seize discard
+			// ownership (see cancel()), since disposing the worker cancels the task.
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_DISCARDED) {
+					// cancel already seized discard ownership and swept the queue at seizure
+					// time; discard the signalling element if it was enqueued after that sweep
+					if (sourceMode == ASYNC) {
+						queue.clear();
+					}
+					else {
+						Operators.onDiscard(dataSignal, actual.currentContext());
+					}
+					return;
+				}
+				if (dg == DRAIN_IDLE) {
+					if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_SCHEDULED)) {
+						break;
+					}
+					continue;
+				}
+				if (dg == DRAIN_SCHEDULED) {
+					// a drain task is already pending and will observe our WIP increment
+					return;
+				}
+				// DRAIN_RUNNING with WIP == 0 means the running drain is exiting (it yields
+				// ownership before subtracting WIP); spin until it releases the slot
+				Thread.yield();
+			}
+
 			try {
 				worker.schedule(this);
 			}
 			catch (RejectedExecutionException ree) {
+				// the drain task will never run, so the queue keeps no owner: seize discard
+				// ownership so a racing cancel does not discard a second time (queue already
+				// swept below), and a later trySchedule/cancel respects the terminal state
+				DRAIN_GUARD.lazySet(this, DRAIN_DISCARDED);
+				if (cancelled) {
+					// cancel already seized discard ownership and swept the queue; the
+					// WIP==0 branch below would discard a second time, so just drop the error
+					Operators.onErrorDropped(ree, actual.currentContext());
+					return;
+				}
 				if (sourceMode == ASYNC) {
 					// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
 					queue.clear();
@@ -389,9 +492,16 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				int w = wip;
 				if (missed == w) {
 					produced = e;
+					// yield drain ownership before releasing WIP so cancel can seize discard
+					// if this loop exit races it (queue may hold elements awaiting demand)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
 					missed = WIP.addAndGet(this, -missed);
 					if (missed == 0) {
 						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
 					}
 				}
 				else {
@@ -464,9 +574,16 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				int w = wip;
 				if (missed == w) {
 					produced = e;
+					// yield drain ownership before releasing WIP so cancel can seize discard
+					// if this loop exit races it (queue may hold elements awaiting demand)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
 					missed = WIP.addAndGet(this, -missed);
 					if (missed == 0) {
 						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
 					}
 				}
 				else {
@@ -503,9 +620,20 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 					return;
 				}
 
-				missed = WIP.addAndGet(this, -missed);
-				if (missed == 0) {
-					break;
+				if (missed == wip) {
+					// yield drain ownership before releasing WIP (see runSync)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
+					missed = WIP.addAndGet(this, -missed);
+					if (missed == 0) {
+						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
+					}
+				}
+				else {
+					missed = WIP.addAndGet(this, -missed);
 				}
 			}
 		}
@@ -526,6 +654,20 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 
 		@Override
 		public void run() {
+			// claim drain ownership; bow out if cancel seized discard (DRAIN_DISCARDED, the
+			// scheduled task was cancelled by worker.dispose()) or another drain invocation
+			// already owns draining via the missed-count handoff (DRAIN_RUNNING)
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_SCHEDULED) {
+					if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_RUNNING)) {
+						break;
+					}
+					continue;
+				}
+				return;
+			}
+
 			if (outputFused) {
 				runBackfused();
 			}
@@ -713,6 +855,17 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				AtomicIntegerFieldUpdater.newUpdater(PublishOnConditionalSubscriber.class,
 						"discardGuard");
 
+		static final int DRAIN_IDLE = 0;
+		static final int DRAIN_SCHEDULED = 1;
+		static final int DRAIN_RUNNING = 2;
+		static final int DRAIN_DISCARDED = 3;
+
+		volatile int drainGuard;
+		@SuppressWarnings("rawtypes")
+		static final AtomicIntegerFieldUpdater<PublishOnConditionalSubscriber> DRAIN_GUARD =
+				AtomicIntegerFieldUpdater.newUpdater(PublishOnConditionalSubscriber.class,
+						"drainGuard");
+
 		volatile long requested;
 		@SuppressWarnings("rawtypes")
 		static final AtomicLongFieldUpdater<PublishOnConditionalSubscriber> REQUESTED =
@@ -847,14 +1000,66 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 			worker.dispose();
 
 			if (WIP.getAndIncrement(this) == 0) {
-				if (sourceMode == ASYNC) {
-					// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
-					queue.clear();
+				// no drain is scheduled or running, so nobody else will discard the queue
+				DRAIN_GUARD.lazySet(this, DRAIN_DISCARDED);
+				discardQueueOnCancel();
+				return;
+			}
+
+			// WIP is non-zero both while a drain is running and while a drain task is
+			// merely scheduled (not yet started). Disposing the worker above cancels a
+			// scheduled-but-not-started task, so such a drain will never run and would
+			// never discard the queue. Seize discard ownership from it via drainGuard;
+			// a drain that did start (DRAIN_RUNNING) sees cancelled and discards itself.
+			if (DRAIN_GUARD.compareAndSet(this, DRAIN_SCHEDULED, DRAIN_DISCARDED) ||
+					DRAIN_GUARD.compareAndSet(this, DRAIN_IDLE, DRAIN_DISCARDED)) {
+				discardQueueOnCancel();
+			}
+		}
+
+		void discardQueueOnCancel() {
+			if (actual.currentContext() == null) {
+				// cancel raced onSubscribe (downstream not yet wired with a context):
+				// fall back to a plain clear, discarding itself is impossible without context
+				queue.clear();
+				return;
+			}
+			if (sourceMode == ASYNC) {
+				// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
+				queue.clear();
+			}
+			else if (outputFused) {
+				// We are the holder of the queue, but we still have to perform discarding under the guarded block
+				// to prevent any racing done by downstream. The drain never started (ownership seized
+				// above), so there is no racing drain loop consuming from the queue.
+				this.clear();
+			}
+			else {
+				// discard MUST be happening only and only if there is no racing on elements consumption,
+				// which is guaranteed by drainGuard ownership here in case non-fused output
+				Operators.onDiscardQueueWithClear(queue, actual.currentContext(), null);
+			}
+		}
+
+		/**
+		 * Re-acquires drain ownership ({@code DRAIN_RUNNING}) after yielding it at the
+		 * missed-count exit gate, so a racing {@code cancel()} or a freshly scheduled
+		 * drain task cannot both poll the queue concurrently.
+		 *
+		 * @return false if cancel seized discard ownership in the meantime (DRAIN_DISCARDED),
+		 *         in which case the caller must stop polling the queue immediately
+		 */
+		boolean acquireRunning() {
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_RUNNING) {
+					return true;
 				}
-				else if (!outputFused) {
-					// discard MUST be happening only and only if there is no racing on elements consumption
-					// which is guaranteed by the WIP guard here in case non-fused output
-					Operators.onDiscardQueueWithClear(queue, actual.currentContext(), null);
+				if (dg == DRAIN_DISCARDED) {
+					return false;
+				}
+				if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_RUNNING)) {
+					return true;
 				}
 			}
 		}
@@ -877,10 +1082,51 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				return;
 			}
 
+			// claim the drain slot before releasing the task to the worker: a cancel that
+			// arrives while the task is merely scheduled must be able to seize discard
+			// ownership (see cancel()), since disposing the worker cancels the task.
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_DISCARDED) {
+					// cancel already seized discard ownership and swept the queue at seizure
+					// time; discard the signalling element if it was enqueued after that sweep
+					if (sourceMode == ASYNC) {
+						queue.clear();
+					}
+					else {
+						Operators.onDiscard(dataSignal, actual.currentContext());
+					}
+					return;
+				}
+				if (dg == DRAIN_IDLE) {
+					if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_SCHEDULED)) {
+						break;
+					}
+					continue;
+				}
+				if (dg == DRAIN_SCHEDULED) {
+					// a drain task is already pending and will observe our WIP increment
+					return;
+				}
+				// DRAIN_RUNNING with WIP == 0 means the running drain is exiting (it yields
+				// ownership before subtracting WIP); spin until it releases the slot
+				Thread.yield();
+			}
+
 			try {
 				worker.schedule(this);
 			}
 			catch (RejectedExecutionException ree) {
+				// the drain task will never run, so the queue keeps no owner: seize discard
+				// ownership so a racing cancel does not discard a second time (queue already
+				// swept below), and a later trySchedule/cancel respects the terminal state
+				DRAIN_GUARD.lazySet(this, DRAIN_DISCARDED);
+				if (cancelled) {
+					// cancel already seized discard ownership and swept the queue; the
+					// WIP==0 branch below would discard a second time, so just drop the error
+					Operators.onErrorDropped(ree, actual.currentContext());
+					return;
+				}
 				if (sourceMode == ASYNC) {
 					// delegates discarding to the queue holder to ensure there is no racing on draining from the SpScQueue
 					queue.clear();
@@ -955,9 +1201,16 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				int w = wip;
 				if (missed == w) {
 					produced = e;
+					// yield drain ownership before releasing WIP so cancel can seize discard
+					// if this loop exit races it (queue may hold elements awaiting demand)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
 					missed = WIP.addAndGet(this, -missed);
 					if (missed == 0) {
 						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
 					}
 				}
 				else {
@@ -1024,9 +1277,16 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 				if (missed == w) {
 					produced = emitted;
 					consumed = polled;
+					// yield drain ownership before releasing WIP so cancel can seize discard
+					// if this loop exit races it (queue may hold elements awaiting demand)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
 					missed = WIP.addAndGet(this, -missed);
 					if (missed == 0) {
 						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
 					}
 				}
 				else {
@@ -1064,15 +1324,40 @@ final class FluxPublishOn<T> extends InternalFluxOperator<T, T> implements Fusea
 					return;
 				}
 
-				missed = WIP.addAndGet(this, -missed);
-				if (missed == 0) {
-					break;
+				if (missed == wip) {
+					// yield drain ownership before releasing WIP (see runSync)
+					DRAIN_GUARD.compareAndSet(this, DRAIN_RUNNING, DRAIN_IDLE);
+					missed = WIP.addAndGet(this, -missed);
+					if (missed == 0) {
+						break;
+					}
+					if (!acquireRunning()) {
+						// cancel seized discard ownership; stop polling the queue
+						return;
+					}
+				}
+				else {
+					missed = WIP.addAndGet(this, -missed);
 				}
 			}
 		}
 
 		@Override
 		public void run() {
+			// claim drain ownership; bow out if cancel seized discard (DRAIN_DISCARDED, the
+			// scheduled task was cancelled by worker.dispose()) or another drain invocation
+			// already owns draining via the missed-count handoff (DRAIN_RUNNING)
+			for (;;) {
+				int dg = drainGuard;
+				if (dg == DRAIN_SCHEDULED) {
+					if (DRAIN_GUARD.compareAndSet(this, dg, DRAIN_RUNNING)) {
+						break;
+					}
+					continue;
+				}
+				return;
+			}
+
 			if (outputFused) {
 				runBackfused();
 			}

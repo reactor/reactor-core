@@ -1506,4 +1506,47 @@ public class FluxPublishOnTest extends FluxOperatorTest<String, String> {
 		runOnScannable.parents().forEach(System.out::println);
 		System.out.println(runOnScannable.scan(Scannable.Attr.BUFFERED));
 	}
+
+	@Test
+	void cancelBeforeScheduledDrainDiscardsQueuedElements() throws Exception {
+		ExecutorService exec = Executors.newSingleThreadExecutor();
+		CountDownLatch block = new CountDownLatch(1);
+		CountDownLatch blockerStarted = new CountDownLatch(1);
+		try {
+			exec.submit(() -> {
+				blockerStarted.countDown();
+				block.await(10, TimeUnit.SECONDS);
+				return null;
+			}); // keeps the drain task pending in the single-thread executor
+			assertThat(blockerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+			AtomicInteger seen = new AtomicInteger();
+			AtomicInteger discarded = new AtomicInteger();
+			Sinks.Many<Integer> sink = Sinks.many().unicast().onBackpressureBuffer();
+			BaseSubscriber<Integer> sub = new BaseSubscriber<Integer>() {
+				@Override
+				protected void hookOnNext(Integer value) {
+					seen.incrementAndGet();
+				}
+			};
+			sink.asFlux()
+			    .hide()
+			    .publishOn(Schedulers.fromExecutorService(exec))
+			    .doOnDiscard(Integer.class, i -> discarded.incrementAndGet())
+			    .subscribe(sub);
+
+			for (int i = 0; i < 10; i++) {
+				sink.tryEmitNext(i);
+			}
+			sub.cancel();
+			block.countDown();
+
+			// queued elements must be delivered or discarded (via doOnDiscard), never leaked
+			assertThat(seen.get() + discarded.get()).isEqualTo(10);
+		}
+		finally {
+			block.countDown();
+			exec.shutdownNow();
+		}
+	}
 }
