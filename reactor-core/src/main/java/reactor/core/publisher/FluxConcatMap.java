@@ -290,6 +290,9 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 					actual.onError(e);
 				}
 			}
+			else {
+				Operators.onDiscard(value, this.ctx);
+			}
 		}
 
 		@Override
@@ -439,6 +442,10 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 											}
 											return;
 										}
+									}
+									else {
+										Operators.onDiscard(vr, this.ctx);
+										return;
 									}
 									continue;
 								}
