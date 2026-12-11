@@ -340,6 +340,23 @@ final class ExecutorScheduler implements Scheduler, Scannable {
 				}
 				catch (Throwable ex) {
 					r.dispose();
+					// Release the drain claim so a later schedule can restart it
+					// once the executor recovers. If other tasks queued up while
+					// execute() was failing, hand the drain off for them; if that
+					// is rejected too, reset wip so the next schedule retries.
+					int remaining = WIP.decrementAndGet(this);
+					while (remaining != 0) {
+						try {
+							executor.execute(this);
+							break;
+						}
+						catch (Throwable retryEx) {
+							if (WIP.compareAndSet(this, remaining, 0)) {
+								break;
+							}
+							remaining = wip;
+						}
+					}
 					Schedulers.handleError(ex);
 					throw Exceptions.failWithRejected(ex);
 				}
@@ -358,7 +375,7 @@ final class ExecutorScheduler implements Scheduler, Scannable {
 
 			ExecutorTrackedRunnable r;
 
-			while ((r = q.poll()) != null && !q.isEmpty()) {
+			while ((r = q.poll()) != null) {
 				r.dispose();
 			}
 		}
@@ -393,6 +410,11 @@ final class ExecutorScheduler implements Scheduler, Scannable {
 					ExecutorTrackedRunnable task = q.poll();
 
 					if (task == null) {
+						// Queued tasks were disposed before the drain reached
+						// them and removed themselves from the queue. Count
+						// the missing ones as done, otherwise wip never
+						// reaches zero and this loop busy-spins.
+						e = r;
 						break;
 					}
 
