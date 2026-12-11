@@ -29,6 +29,8 @@ ext {
 		].join(","),
 		"Import-Package": [
 			"!javax.annotation",
+			// JSpecify contains only nullness annotations, which the JVM ignores when absent.
+			'org.jspecify.annotations;resolution:=optional;version="[1.0,2)"',
 			"*"
 		].join(","),
 		"Bundle-Name" : "reactor-test",

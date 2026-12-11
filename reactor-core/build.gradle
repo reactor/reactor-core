@@ -37,6 +37,8 @@ ext {
 			'org.slf4j;resolution:=optional;version="[1.5.4,2)"',
 			"reactor.blockhound.*;resolution:=optional",
 			"io.micrometer.*;resolution:=optional",
+			// JSpecify contains only nullness annotations, which the JVM ignores when absent.
+			'org.jspecify.annotations;resolution:=optional;version="[1.0,2)"',
 			// The Java 8 variant uses sun.misc; Java 11+ replaces it with StackWalker.
 			'${if;${classes;NAMED;reactor.core.publisher.CallSiteSupplierFactory;VERSION;52.*};sun.misc;!sun.misc}',
 			"*"
