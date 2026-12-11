@@ -25,10 +25,12 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import reactor.core.Disposable;
 import reactor.core.Exceptions;
 import reactor.core.Scannable;
 
@@ -201,6 +203,65 @@ public class ExecutorSchedulerTest extends AbstractSchedulerTest {
 				.doesNotThrowAnyException();
 
 		assertThat(count).hasValue(3);
+	}
+
+	@Test
+	public void trampolineWorkerRecoversAfterTransientRejection() {
+		AtomicInteger attempts = new AtomicInteger();
+		Executor executor = task -> {
+			if (attempts.incrementAndGet() == 1) {
+				throw new RejectedExecutionException("saturated");
+			}
+			task.run();
+		};
+		Scheduler.Worker worker = Schedulers.fromExecutor(executor, true).createWorker();
+		try {
+			assertThatExceptionOfType(RejectedExecutionException.class)
+					.isThrownBy(() -> worker.schedule(() -> { }));
+
+			AtomicBoolean done = new AtomicBoolean();
+			worker.schedule(() -> done.set(true));
+
+			assertThat(done.get()).isTrue();
+			assertThat(worker.isDisposed()).isFalse();
+		}
+		finally {
+			worker.dispose();
+		}
+	}
+
+	@Test
+	public void trampolineWorkerDrainExitsWhenQueuedTaskDisposedBeforeRun() throws InterruptedException {
+		AtomicReference<Runnable> drain = new AtomicReference<>();
+		Scheduler.Worker worker = Schedulers.fromExecutor(drain::set, true).createWorker();
+		try {
+			AtomicBoolean done = new AtomicBoolean();
+			Disposable task = worker.schedule(() -> done.set(true));
+			task.dispose();
+
+			Thread drainThread = new Thread(drain.get());
+			drainThread.start();
+			drainThread.join(TimeUnit.SECONDS.toMillis(5));
+
+			assertThat(drainThread.isAlive()).isFalse();
+			assertThat(done.get()).isFalse();
+		}
+		finally {
+			worker.dispose();
+		}
+	}
+
+	@Test
+	public void trampolineWorkerDisposeDisposesEveryQueuedTask() {
+		AtomicReference<Runnable> drain = new AtomicReference<>();
+		Scheduler.Worker worker = Schedulers.fromExecutor(drain::set, true).createWorker();
+		Disposable first = worker.schedule(() -> { });
+		Disposable second = worker.schedule(() -> { });
+
+		worker.dispose();
+
+		assertThat(first.isDisposed()).isTrue();
+		assertThat(second.isDisposed()).isTrue();
 	}
 
 	@Test
