@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017-2025 VMware Inc. or its affiliates, All Rights Reserved.
+ * Copyright (c) 2017-2026 VMware Inc. or its affiliates, All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -1134,6 +1134,65 @@ public class FluxWindowPredicateTest extends
 
 		assertThat(discardMain).containsExactly(2, 3, 4, 5, 6);
 		assertThat(discardWindow).isEmpty();
+	}
+
+	@Test
+	// see https://github.com/reactor/reactor-core/issues/4535
+	public void discardPolledElementOnCancelWindowUntil() {
+		List<Object> discarded = new ArrayList<>();
+		List<Integer> received = new ArrayList<>();
+		List<Flux<Integer>> windows = new ArrayList<>();
+
+		Sinks.Many<Integer> sink = Sinks.many().unicast().onBackpressureBuffer();
+		Disposable outer = sink.asFlux()
+		                       .windowUntil(i -> false)
+		                       .subscribe(windows::add);
+
+		// queue elements in the window before subscribing to it, so that
+		// cancelling from within onNext leaves elements behind in the queue
+		sink.tryEmitNext(1);
+		sink.tryEmitNext(2);
+		sink.tryEmitNext(3);
+		sink.tryEmitNext(4);
+
+		assertThat(windows).hasSize(1);
+		windows.get(0)
+		       .contextWrite(Context.of(Hooks.KEY_ON_DISCARD, (Consumer<Object>) discarded::add))
+		       // unbounded request so the drain loop polls the next element
+		       // before noticing the cancellation triggered by take(1)
+		       .take(1, false)
+		       .subscribe(received::add);
+
+		assertThat(received).containsExactly(1);
+		// the element polled right after cancellation (2) must be discarded
+		// just like the ones still queued behind it (3, 4)
+		assertThat(discarded).containsExactly(2, 3, 4);
+
+		outer.dispose();
+	}
+
+	@Test
+	// see https://github.com/reactor/reactor-core/issues/4535
+	public void discardElementOfferedAfterCancelWindowUntil() {
+		List<Object> discarded = new ArrayList<>();
+
+		CoreSubscriber<Flux<Integer>> mainActual = new LambdaSubscriber<>(null, e -> {}, null, null);
+		FluxWindowPredicate.WindowPredicateMain<Integer> main = new FluxWindowPredicate.WindowPredicateMain<>(mainActual,
+				Queues.<Flux<Integer>>unbounded().get(), Queues.unbounded(), 123, i -> true, Mode.UNTIL);
+		main.onSubscribe(Operators.emptySubscription());
+
+		FluxWindowPredicate.WindowFlux<Integer> window = new FluxWindowPredicate.WindowFlux<>(
+				Queues.<Integer>unbounded().get(), main);
+		window.subscribe(new LambdaSubscriber<>(null, e -> {}, null, null,
+				Context.of(Hooks.KEY_ON_DISCARD, (Consumer<Object>) discarded::add)));
+
+		window.cancel();
+		// simulate an in-flight onNext racing with the cancellation above:
+		// the element must be discarded rather than left in the queue
+		window.onNext(42);
+
+		assertThat(discarded).containsExactly(42);
+		assertThat(window.queue).isEmpty();
 	}
 
 	@Test
