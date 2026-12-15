@@ -668,7 +668,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					T t = q.poll();
 					boolean empty = t == null;
 
-					if (checkTerminated(d, empty, a, q)) {
+					if (checkTerminated(d, empty, a, t)) {
 						return;
 					}
 
@@ -682,7 +682,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				}
 
 				if (r == e) {
-					if (checkTerminated(done, q.isEmpty(), a, q)) {
+					if (checkTerminated(done, q.isEmpty(), a, null)) {
 						return;
 					}
 				}
@@ -707,14 +707,10 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		void drainFused(Subscriber<? super T> a) {
 			int missed = 1;
 
-			final Queue<T> q = queue;
-
 			for (; ; ) {
 
 				if (cancelled) {
-					Operators.onDiscardQueueWithClear(q, ctx, null);
-					ctx = Context.empty();
-					actual = null;
+					cancelCleanup(null);
 					return;
 				}
 
@@ -745,25 +741,58 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 
 		void drain() {
 			Subscriber<? super T> a = actual;
-			if (a != null) {
-				if (WIP.getAndIncrement(this) != 0) {
-					return;
+			if (a == null) {
+				if (cancelled && WIP.getAndIncrement(this) == 0) {
+					cancelCleanup(null);
 				}
+				return;
+			}
 
-				if (enableOperatorFusion) {
-					drainFused(a);
-				}
-				else {
-					drainRegular(a);
+			if (WIP.getAndIncrement(this) != 0) {
+				return;
+			}
+
+			if (cancelled) {
+				cancelCleanup(null);
+				return;
+			}
+
+			if (enableOperatorFusion) {
+				drainFused(a);
+			}
+			else {
+				drainRegular(a);
+			}
+		}
+
+		/**
+		 * Discard a potentially already polled element as well as all remaining queued
+		 * elements after cancellation, release the {@link #WIP} slot(s) held by the
+		 * caller and retry if an element was concurrently offered while discarding.
+		 * The {@link #ctx} is intentionally retained so that late elements can still
+		 * be discarded with the discard hook until the window becomes unreachable.
+		 */
+		void cancelCleanup(@Nullable T polled) {
+			Operators.onDiscard(polled, ctx);
+			actual = null;
+
+			for (; ; ) {
+				Operators.onDiscardQueueWithClear(queue, ctx, null);
+
+				if (WIP.decrementAndGet(this) == 0) {
+					if (queue.isEmpty()) {
+						return;
+					}
+					if (WIP.getAndIncrement(this) != 0) {
+						return;
+					}
 				}
 			}
 		}
 
-		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, Queue<?> q) {
+		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, @Nullable T polled) {
 			if (cancelled) {
-				Operators.onDiscardQueueWithClear(q, ctx, null);
-				ctx = Context.empty();
-				actual = null;
+				cancelCleanup(polled);
 				return true;
 			}
 			if (d && empty) {
@@ -783,11 +812,21 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		}
 
 		public void onNext(T t) {
+			if (cancelled) {
+				Operators.onDiscard(t, ctx);
+				return;
+			}
+
 			Subscriber<? super T> a = actual;
 
 			if (!queue.offer(t)) {
 				onError(Operators.onOperatorError(this, Exceptions.failWithOverflow(Exceptions.BACKPRESSURE_ERROR_QUEUE_FULL), t,
 						ctx));
+				return;
+			}
+			if (cancelled) {
+				//cancellation raced with the offer, ensure the element is discarded
+				drain();
 				return;
 			}
 			if (enableOperatorFusion) {
@@ -865,11 +904,8 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			}
 
 			if (!enableOperatorFusion) {
-				if (WIP.getAndIncrement(this) == 0) {
-					Operators.onDiscardQueueWithClear(queue, ctx, null);
-				}
+				drain();
 			}
-
 		}
 
 		@Override

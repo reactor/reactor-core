@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017-2025 VMware Inc. or its affiliates, All Rights Reserved.
+ * Copyright (c) 2017-2026 VMware Inc. or its affiliates, All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,14 +17,18 @@
 package reactor.core.publisher;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -39,6 +43,7 @@ import reactor.core.Disposables;
 import reactor.core.Fuseable;
 import reactor.core.Scannable;
 import reactor.core.publisher.FluxBufferPredicate.Mode;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.MemoryUtils;
 import reactor.test.StepVerifier;
@@ -1136,6 +1141,128 @@ public class FluxWindowPredicateTest extends
 		assertThat(discardWindow).isEmpty();
 	}
 
+	//see https://github.com/reactor/reactor-core/issues/4535
+	@Test
+	public void cancelDuringDrainDiscardsPolledElementAndLateOffer() {
+		List<Object> discarded = new ArrayList<>();
+		DiscardingSubscriber<Integer> inner = new DiscardingSubscriber<>(discarded, Long.MAX_VALUE);
+		WindowCapturingSubscriber<Integer> outer = new WindowCapturingSubscriber<>(inner);
+		TestPublisher<Integer> source = TestPublisher.create();
+
+		FluxWindowPredicate<Integer> windowUntil = new FluxWindowPredicate<>(
+				source.flux(),
+				Queues.small(),
+				() -> new ArrayDeque<Integer>() {
+					@Override
+					public Integer poll() {
+						Integer value = super.poll();
+						if (value != null) {
+							FluxWindowPredicate.WindowFlux<Integer> window = outer.windowRef.get();
+							if (window != null) {
+								window.cancel();
+							}
+						}
+						return value;
+					}
+				},
+				1,
+				ignore -> false,
+				Mode.UNTIL);
+
+		windowUntil.subscribe(outer);
+
+		source.next(1);
+
+		FluxWindowPredicate.WindowFlux<Integer> window = outer.windowRef.get();
+		if (window == null) {
+			fail("window was not emitted");
+			return;
+		}
+		//simulate an element concurrently offered by the main sequence right after cancellation
+		window.onNext(42);
+
+		assertThat(inner.received).isEmpty();
+		assertThat(discarded).containsExactly(1, 42);
+	}
+
+	//see https://github.com/reactor/reactor-core/issues/4535
+	@Test
+	public void elementOfferedAfterCancelIsDiscarded() {
+		List<Object> discarded = new ArrayList<>();
+		DiscardingSubscriber<Integer> inner = new DiscardingSubscriber<>(discarded, 0);
+		WindowCapturingSubscriber<Integer> outer = new WindowCapturingSubscriber<>(inner);
+		TestPublisher<Integer> source = TestPublisher.create();
+
+		FluxWindowPredicate<Integer> windowUntil = new FluxWindowPredicate<>(
+				source.flux(),
+				Queues.small(),
+				Queues.unbounded(),
+				1,
+				ignore -> false,
+				Mode.UNTIL);
+
+		windowUntil.subscribe(outer);
+
+		source.next(1);
+
+		FluxWindowPredicate.WindowFlux<Integer> window = outer.windowRef.get();
+		if (window == null) {
+			fail("window was not emitted");
+			return;
+		}
+		inner.cancel();
+
+		//simulate an element concurrently offered by the main sequence right after cancellation
+		window.onNext(42);
+
+		assertThat(inner.received).isEmpty();
+		assertThat(discarded).containsExactly(1, 42);
+	}
+
+	//see https://github.com/reactor/reactor-core/issues/4535
+	@Test
+	public void cancelWithPublishOnSubscribeOnAndTakeDiscardsAllResources() throws InterruptedException {
+		AtomicLong created = new AtomicLong();
+		AtomicLong released = new AtomicLong();
+		Scheduler sourceScheduler = Schedulers.newSingle("window-until-discard");
+
+		try {
+			//bounded version of the 20_000 iterations from the issue so the test suite stays fast
+			for (int i = 0; i < 2_000; i++) {
+				ThreadLocalRandom random = ThreadLocalRandom.current();
+				int count = 500 + random.nextInt(2000);
+				Flux.range(0, count)
+				    .map(ignore -> new Resource(created, released))
+				    .subscribeOn(sourceScheduler)
+				    .windowUntil(ignore -> false)
+				    .flatMap(window -> window.map(resource -> {
+					    resource.release();
+					    return 1;
+				    }))
+				    .publishOn(Schedulers.boundedElastic(), 1 + random.nextInt(32))
+				    .take(1 + random.nextInt(count))
+				    .doOnDiscard(Resource.class, Resource::release)
+				    .blockLast();
+
+				//the cancellation of the source task is asynchronous: wait for it to settle so that
+				//the created/released counters are sampled once all discards have been accounted for
+				CountDownLatch sourceTaskDone = new CountDownLatch(1);
+				sourceScheduler.schedule(sourceTaskDone::countDown);
+				assertThat(sourceTaskDone.await(5, TimeUnit.SECONDS))
+						.as("source task finished (iteration %d)", i)
+						.isTrue();
+			}
+		}
+		finally {
+			sourceScheduler.dispose();
+		}
+
+		long lost = created.get() - released.get();
+		assertThat(lost)
+				.as("created=" + created.get() + " released=" + released.get() + " lost=" + lost)
+				.isZero();
+	}
+
 	@Test
 	public void scanOperator(){
 		Flux<Integer> parent = Flux.just(1);
@@ -1208,4 +1335,111 @@ public class FluxWindowPredicateTest extends
 		test.cancel();
 		Assertions.assertThat(test.scan(Scannable.Attr.CANCELLED)).isTrue();
     }
+
+	static final class WindowCapturingSubscriber<T> implements CoreSubscriber<Flux<T>> {
+
+		final AtomicReference<FluxWindowPredicate.WindowFlux<T>> windowRef = new AtomicReference<>();
+
+		final CoreSubscriber<T> inner;
+
+		WindowCapturingSubscriber(CoreSubscriber<T> inner) {
+			this.inner = inner;
+		}
+
+		@Override
+		public Context currentContext() {
+			return Context.empty();
+		}
+
+		@Override
+		public void onSubscribe(Subscription s) {
+			s.request(Long.MAX_VALUE);
+		}
+
+		@Override
+		public void onNext(Flux<T> window) {
+			windowRef.set((FluxWindowPredicate.WindowFlux<T>) window);
+			window.subscribe(inner);
+		}
+
+		@Override
+		public void onError(Throwable t) {
+		}
+
+		@Override
+		public void onComplete() {
+		}
+	}
+
+	static final class DiscardingSubscriber<T> implements CoreSubscriber<T> {
+
+		final List<T> received = new ArrayList<>();
+
+		final List<Object> discarded;
+
+		final long initialRequest;
+
+		volatile Subscription subscription;
+
+		volatile Throwable error;
+
+		volatile boolean completed;
+
+		DiscardingSubscriber(List<Object> discarded, long initialRequest) {
+			this.discarded = discarded;
+			this.initialRequest = initialRequest;
+		}
+
+		@Override
+		public Context currentContext() {
+			return Context.of(Hooks.KEY_ON_DISCARD, (Consumer<Object>) discarded::add);
+		}
+
+		@Override
+		public void onSubscribe(Subscription s) {
+			this.subscription = s;
+			if (initialRequest > 0) {
+				s.request(initialRequest);
+			}
+		}
+
+		@Override
+		public void onNext(T t) {
+			received.add(t);
+		}
+
+		@Override
+		public void onError(Throwable t) {
+			error = t;
+		}
+
+		@Override
+		public void onComplete() {
+			completed = true;
+		}
+
+		void cancel() {
+			Subscription s = subscription;
+			assert s != null : "not subscribed";
+			s.cancel();
+		}
+	}
+
+	static final class Resource {
+
+		private final AtomicLong released;
+
+		final AtomicBoolean done = new AtomicBoolean();
+
+		Resource(AtomicLong created, AtomicLong released) {
+			this.released = released;
+			created.incrementAndGet();
+		}
+
+		void release() {
+			if (this.done.compareAndSet(false, true)) {
+				this.released.incrementAndGet();
+			}
+		}
+	}
 }
