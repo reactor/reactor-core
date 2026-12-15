@@ -12,8 +12,11 @@ Such errors should still be dealt with at the application level. For instance, y
 display an error notification in a UI or send a meaningful error payload in a REST
 endpoint. For this reason, the subscriber's `onError` method should always be defined.
 
-WARNING: If not defined, `onError` throws an `UnsupportedOperationException`. You can
-further detect and triage it with the `Exceptions.isErrorCallbackNotImplemented` method.
+WARNING: If not defined, the lambda-based `subscribe` variants log the error at `ERROR`
+level through `Operators.onErrorDropped` instead of throwing. It is thrown only if a
+`Hooks.onErrorDropped` hook rethrows it. A `BaseSubscriber` that does not override
+`hookOnError` still throws an `UnsupportedOperationException`. You can further detect and
+triage it with the `Exceptions.isErrorCallbackNotImplemented` method.
 
 Reactor also offers alternative means of dealing with errors in the middle of the chain,
 as error-handling operators. The following example shows how to do so:
