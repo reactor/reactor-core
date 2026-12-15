@@ -668,7 +668,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					T t = q.poll();
 					boolean empty = t == null;
 
-					if (checkTerminated(d, empty, a, q)) {
+					if (checkTerminated(d, empty, a, q, t)) {
 						return;
 					}
 
@@ -682,7 +682,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				}
 
 				if (r == e) {
-					if (checkTerminated(done, q.isEmpty(), a, q)) {
+					if (checkTerminated(done, q.isEmpty(), a, q, null)) {
 						return;
 					}
 				}
@@ -713,7 +713,8 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 
 				if (cancelled) {
 					Operators.onDiscardQueueWithClear(q, ctx, null);
-					ctx = Context.empty();
+					// keep ctx so that an in-flight onNext racing with the
+					// cancellation can still discard its element with the hook
 					actual = null;
 					return;
 				}
@@ -744,9 +745,20 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		}
 
 		void drain() {
+			drain(null);
+		}
+
+		void drain(@Nullable T dataSignal) {
 			Subscriber<? super T> a = actual;
 			if (a != null) {
 				if (WIP.getAndIncrement(this) != 0) {
+					if (dataSignal != null && cancelled) {
+						// discard given dataSignal since no more is enqueued
+						// (spec guarantees serialised onXXX calls) and the
+						// holder of the WIP guard may already have discarded
+						// the queue, e.g. cancel() winning the guard
+						Operators.onDiscard(dataSignal, ctx);
+					}
 					return;
 				}
 
@@ -757,12 +769,17 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					drainRegular(a);
 				}
 			}
+			else if (dataSignal != null && cancelled) {
+				Operators.onDiscard(dataSignal, ctx);
+			}
 		}
 
-		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, Queue<?> q) {
+		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, Queue<?> q, @Nullable T v) {
 			if (cancelled) {
+				Operators.onDiscard(v, ctx);
 				Operators.onDiscardQueueWithClear(q, ctx, null);
-				ctx = Context.empty();
+				// keep ctx so that an in-flight onNext racing with the
+				// cancellation can still discard its element with the hook
 				actual = null;
 				return true;
 			}
@@ -783,6 +800,11 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		}
 
 		public void onNext(T t) {
+			if (cancelled) {
+				Operators.onDiscard(t, ctx);
+				return;
+			}
+
 			Subscriber<? super T> a = actual;
 
 			if (!queue.offer(t)) {
@@ -791,12 +813,17 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				return;
 			}
 			if (enableOperatorFusion) {
-				if (a != null) {
+				if (cancelled) {
+					// raced with cancellation: downstream may already have
+					// cleared the queue and will not poll this element
+					Operators.onDiscard(t, ctx);
+				}
+				else if (a != null) {
 					a.onNext(null); // in op-fusion, onNext(null) is the indicator of more data
 				}
 			}
 			else {
-				drain();
+				drain(t);
 			}
 		}
 
