@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2011-2026 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 // the docs project is not published on its own, its docsZip is attached to the reactor-core publication
@@ -25,9 +14,9 @@ jar {
 	manifest.attributes["Build-Jdk-Spec"] = "${System.getProperty("java.specification.version")}"
 	manifest.attributes["Implementation-Title"] = project.name
 	manifest.attributes["Implementation-Version"] = project.version
-	from("${rootDir}/docs/src/docs/dist") {
-		include "LICENSE"
-		into "META-INF"
+	into("META-INF") {
+		from(rootProject.file("LICENSE"))
+		from(rootProject.file("NOTICE"))
 	}
 }
 
@@ -39,18 +28,18 @@ tasks.withType(AbstractArchiveTask).configureEach {
 task sourcesJar(type: Jar) {
 	archiveClassifier.set('sources')
 	from sourceSets.main.allSource
-	from("${rootDir}/docs/src/docs/dist") {
-		include "LICENSE"
-		into "META-INF"
+	into("META-INF") {
+		from(rootProject.file("LICENSE"))
+		from(rootProject.file("NOTICE"))
 	}
 }
 
 task javadocJar(type: Jar) {
 	archiveClassifier.set('javadoc')
 	from javadoc
-	from("${rootDir}/docs/src/docs/dist") {
-		include "LICENSE"
-		into "META-INF"
+	into("META-INF") {
+		from(rootProject.file("LICENSE"))
+		from(rootProject.file("NOTICE"))
 	}
 }
 
@@ -108,16 +97,6 @@ publishing {
 		maven {
 			name = "mock"
 			url = rootProject.layout.buildDirectory.dir("mockRepo").get().asFile.toURI().toString()
-		}
-		if (qualifyVersion("$version") in ["RELEASE", "MILESTONE"]) {
-			maven {
-				name = "sonatype"
-				url = "https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/"
-				credentials {
-					username = findProperty("sonatypeUsername")
-					password = findProperty("sonatypePassword")
-				}
-			}
 		}
 	}
 
@@ -208,23 +187,6 @@ if (rootProject.hasProperty("artifactory_publish_password")) {
 	afterEvaluate {
 		artifactoryPublish {
 			publications(publishing.publications.mavenJava)
-		}
-	}
-}
-
-if (qualifyVersion("$version") in ["RELEASE", "MILESTONE"] || rootProject.hasProperty("forceSigning")) {
-	apply plugin: 'signing'
-
-	signing {
-		//requiring signature if there is a publish task that is not to MavenLocal
-		required {  gradle.taskGraph.allTasks.any { it.name.toLowerCase().contains("publish")	&& !it.name.contains("MavenLocal") && !it.name.contains("MockRepository") } }
-		def signingKey = findProperty("signingKey")
-		def signingPassword = findProperty("signingPassword")
-
-		useInMemoryPgpKeys(signingKey, signingPassword)
-
-		afterEvaluate {
-			sign publishing.publications.mavenJava
 		}
 	}
 }

@@ -15,19 +15,19 @@ antora = "1.0.0"
 antora-yml = "0.0.1"
 archUnit = "0.23.1"
 assertJ = "3.27.7"
-awaitility = "4.3.0"
+awaitility = "4.4.0"
 blockhound = "1.0.19.RELEASE"
 byteBuddy = "1.18.17"
 cglib = "3.3.0"
-errorprone = "2.50.0"
-errorpronePlugin = "5.1.1"
+errorprone = "2.53.0"
+errorpronePlugin = "5.2.0"
 javaObjectLayout = "0.17"
 jmh = "1.37"
 jspecify = "1.0.1"
-junit = "5.14.4"
+junit = "5.14.5"
 logback = "1.2.13"
 mockito = "4.11.0"
-nullaway = "0.14.2"
+nullaway = "0.14.4"
 slf4j = "1.7.36"
 testng = "7.5.1" # since 7.6 JDK8 is unsupported, don't bump
 throwingFunction = "1.6.1"
@@ -75,14 +75,14 @@ errorprone = { module = "com.google.errorprone:error_prone_core", version.ref = 
 nullaway = { module = "com.uber.nullaway:nullaway", version.ref = "nullaway" }
 
 [plugins]
-artifactory = { id = "com.jfrog.artifactory", version = "6.0.5" }
+artifactory = { id = "com.jfrog.artifactory", version = "6.0.6" }
 bnd = { id = "biz.aQute.bnd.builder", version = "7.5.0" }
 download = { id = "de.undercouch.download", version = "5.7.0" }
 japicmp = { id = "me.champeau.gradle.japicmp", version = "0.4.6" }
 jcstress = { id = "io.github.reyerizo.gradle.jcstress", version = "1.0.0" }
 nohttp = { id = "io.spring.nohttp", version = "0.0.11" }
 shadow = { id = "com.gradleup.shadow", version = "9.6.1" }
-spotless = { id = "com.diffplug.spotless", version = "8.11.0" }
+spotless = { id = "com.diffplug.spotless", version = "8.12.0" }
 mrjar = { id = "me.champeau.mrjar",  version = "0.1.1" }
 antora = { id = "org.antora", version.ref = "antora" }
 antora-yml = { id = "io.spring.antora.generate-antora-yml", version.ref = "antora-yml" }
