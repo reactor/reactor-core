@@ -148,8 +148,8 @@ publishing {
 				}
 				licenses {
 					license {
-						name = 'Apache License, Version 2.0'
-						url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+						name = project.findProperty("licenseName") ?: "The Apache License, Version 2.0"
+						url = project.findProperty("licenseUrl") ?: "https://www.apache.org/licenses/LICENSE-2.0.txt"
 						distribution = 'repo'
 					}
 				}
