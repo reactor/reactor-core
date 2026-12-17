@@ -23,6 +23,7 @@ import reactor.core.Scannable;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.TestPublisher;
+import reactor.test.scheduler.VirtualTimeScheduler;
 import reactor.test.subscriber.AssertSubscriber;
 import reactor.test.util.RaceTestUtils;
 
@@ -630,4 +631,35 @@ public class FluxRefCountTest {
 		assertThat(emitted).as("emitted before disconnecting").hasValue(3);
 	}
 
+	@Test
+	void replayZeroDoesNotSubscribeSourceAgainForLateSubscribers() {
+		AtomicInteger subscriptions = new AtomicInteger();
+		Flux<Integer> shared = Flux.just(1, 2)
+		                           .doOnSubscribe(s -> subscriptions.incrementAndGet())
+		                           .replay(0)
+		                           .refCount();
+
+		StepVerifier.create(shared).expectNext(1, 2).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+
+		assertThat(subscriptions).as("source subscriptions").hasValue(1);
+	}
+
+	@Test
+	void replayWithTtlSubscribesSourceOncePerConnection() {
+		VirtualTimeScheduler vts = VirtualTimeScheduler.create();
+		AtomicInteger subscriptions = new AtomicInteger();
+		Flux<Integer> shared = Flux.defer(() -> Flux.just(subscriptions.incrementAndGet()))
+		                           .replay(1, Duration.ofMillis(100), vts)
+		                           .refCount();
+
+		StepVerifier.create(shared).expectNext(1).expectComplete().verify(Duration.ofSeconds(1));
+		vts.advanceTimeBy(Duration.ofMillis(200));
+		StepVerifier.create(shared).expectNext(2).expectComplete().verify(Duration.ofSeconds(1));
+		vts.advanceTimeBy(Duration.ofMillis(200));
+		StepVerifier.create(shared).expectNext(3).expectComplete().verify(Duration.ofSeconds(1));
+
+		assertThat(subscriptions).as("source subscriptions").hasValue(3);
+	}
 }

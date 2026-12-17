@@ -25,6 +25,11 @@ class ConnectableFluxRestoringThreadLocals<T> extends ConnectableFlux<T> {
 	}
 
 	@Override
+	void connectPermanently(Consumer<? super Disposable> cancelSupport) {
+		source.connectPermanently(cancelSupport);
+	}
+
+	@Override
 	public void subscribe(CoreSubscriber<? super T> actual) {
 		source.subscribe(Operators.restoreContextOnSubscriber(source, actual));
 	}

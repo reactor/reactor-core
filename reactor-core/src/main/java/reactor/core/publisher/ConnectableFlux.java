@@ -35,6 +35,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * subscribes.
 	 *
 	 * <p>
+	 * With {@link Flux#publish()}, subscribers that arrive after the source terminated
+	 * receive its terminal signal.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/autoConnect.svg" alt="">
 	 *
 	 * @return a {@link Flux} that connects to the upstream source when the first {@link org.reactivestreams.Subscriber} subscribes
@@ -51,6 +54,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * triggers the connection.
 	 *
 	 * <p>
+	 * With {@link Flux#publish()}, subscribers that arrive after the source terminated
+	 * receive its terminal signal.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/autoConnectWithMinSubscribers.svg" alt="">
 	 *
 	 * @param minSubscribers the minimum number of subscribers
@@ -66,6 +72,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * {@link org.reactivestreams.Subscriber} subscribes and calls the supplied consumer with a {@link Disposable}
 	 * that allows disconnecting.
 	 * <p>
+	 * With {@link Flux#publish()}, subscribers that arrive after the source terminated
+	 * receive its terminal signal.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/autoConnectWithMinSubscribers.svg" alt="">
 	 *
 	 * @param minSubscribers the minimum number of subscribers
@@ -74,7 +83,7 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 */
 	public final Flux<T> autoConnect(int minSubscribers, Consumer<? super Disposable> cancelSupport) {
 		if (minSubscribers == 0) {
-			connect(cancelSupport);
+			connectPermanently(cancelSupport);
 			return this;
 		}
 		if(this instanceof Fuseable){
@@ -121,6 +130,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * when all Subscribers cancelled or the upstream source completed.
 	 *
 	 * <p>
+	 * Once the source has terminated, the next subscriber connects it again, unless the
+	 * terminal signal is still replayed, as with {@link Flux#replay()}.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/refCount.svg" alt="">
 	 *
 	 * @return a reference counting {@link Flux}
@@ -133,6 +145,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * Connects to the upstream source when the given number of {@link org.reactivestreams.Subscriber} subscribes and disconnects
 	 * when all Subscribers cancelled or the upstream source completed.
 	 *
+	 * <p>
+	 * Once the source has terminated, the next subscriber connects it again, unless the
+	 * terminal signal is still replayed, as with {@link Flux#replay()}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/refCountWithMinSubscribers.svg" alt="">
 	 *
@@ -151,6 +166,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * a <strong>deferred</strong> disconnection is scheduled. If any new subscriber comes
 	 * in during the {@code gracePeriod} that follows, the disconnection is cancelled.
 	 *
+	 * <p>
+	 * Once the source has terminated, the next subscriber connects it again, unless the
+	 * terminal signal is still replayed, as with {@link Flux#replay()}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/refCountWithMinSubscribersAndGracePeriod.svg" alt="">
 	 *
@@ -172,6 +190,9 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 * in during the {@code gracePeriod} that follows, the disconnection is cancelled.
 	 *
 	 * <p>
+	 * Once the source has terminated, the next subscriber connects it again, unless the
+	 * terminal signal is still replayed, as with {@link Flux#replay()}.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/refCountWithMinSubscribersAndGracePeriod.svg" alt="">
 	 *
 	 * @param minSubscribers the number of subscribers expected to subscribe before connection
@@ -183,6 +204,14 @@ public abstract class ConnectableFlux<T> extends Flux<T> {
 	 */
 	public final Flux<T> refCount(int minSubscribers, Duration gracePeriod, Scheduler scheduler) {
 		return onAssembly(new FluxRefCountGrace<>(this, minSubscribers, gracePeriod, scheduler));
+	}
+
+	// Connects for a caller that never connects this ConnectableFlux again, such as
+	// autoConnect(). An operator that can then keep the terminal signal of its source for
+	// later subscribers overrides this, and an operator that wraps a ConnectableFlux
+	// forwards it to its source.
+	void connectPermanently(Consumer<? super Disposable> cancelSupport) {
+		connect(cancelSupport);
 	}
 
 	static final Consumer<Disposable> NOOP_DISCONNECT = runnable -> {

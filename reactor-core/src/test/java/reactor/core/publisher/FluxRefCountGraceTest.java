@@ -646,4 +646,18 @@ public class FluxRefCountGraceTest {
 		assertThat(emitted).as("emitted before disconnecting").hasValue(3);
 	}
 
+	@Test
+	void replayZeroDoesNotSubscribeSourceAgainForLateSubscribers() {
+		AtomicInteger subscriptions = new AtomicInteger();
+		Flux<Integer> shared = Flux.just(1, 2)
+		                           .doOnSubscribe(s -> subscriptions.incrementAndGet())
+		                           .replay(0)
+		                           .refCount(1, Duration.ofSeconds(1));
+
+		StepVerifier.create(shared).expectNext(1, 2).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+
+		assertThat(subscriptions).as("source subscriptions").hasValue(1);
+	}
 }

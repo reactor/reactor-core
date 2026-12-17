@@ -73,6 +73,15 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 
 	@Override
 	public void connect(Consumer<? super Disposable> cancelSupport) {
+		connect(cancelSupport, false);
+	}
+
+	@Override
+	void connectPermanently(Consumer<? super Disposable> cancelSupport) {
+		connect(cancelSupport, true);
+	}
+
+	private void connect(Consumer<? super Disposable> cancelSupport, boolean permanently) {
 		boolean doConnect;
 		PublishSubscriber<T> s;
 		for (; ; ) {
@@ -91,6 +100,10 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 			break;
 		}
 
+		if (permanently) {
+			// marked before the source is subscribed, so that a termination is kept
+			s.retainTerminalSignal();
+		}
 		cancelSupport.accept(s);
 		if (doConnect) {
 			source.subscribe(s);
@@ -107,7 +120,7 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 			}
 
 			PublishSubscriber<T> c = connection;
-			if (c == null || (this.resetUponSourceTermination && c.isTerminated())) {
+			if (c == null || (this.resetUponSourceTermination && c.isTerminated() && !c.retainTerminalSignal)) {
 				PublishSubscriber<T> u = new PublishSubscriber<>(prefetch, this);
 				if (!CONNECTION.compareAndSet(this, c, u)) {
 					continue;
@@ -127,7 +140,7 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 				c.drainFromInner();
 				break;
 			}
-			else if (!this.resetUponSourceTermination) {
+			else if (!this.resetUponSourceTermination || c.retainTerminalSignal) {
 				if (c.error != null) {
 					inner.actual.onError(c.error);
 				} else {
@@ -195,6 +208,11 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 
 		volatile @Nullable Throwable error;
 
+		// Set by connectPermanently(): nothing connects the source again, so the connection
+		// stays in place after termination, and late subscribers receive its terminal
+		// signal instead of joining a connection that never connects.
+		volatile boolean retainTerminalSignal;
+
 		@SuppressWarnings("rawtypes")
 		static final AtomicReferenceFieldUpdater<PublishSubscriber, @Nullable Throwable> ERROR =
 				AtomicReferenceFieldUpdater.newUpdater(PublishSubscriber.class,
@@ -209,6 +227,14 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 
 		boolean isTerminated(){
 			return subscribers == TERMINATED;
+		}
+
+		void retainTerminalSignal() {
+			this.retainTerminalSignal = true;
+		}
+
+		boolean resetsUponTermination() {
+			return parent.resetUponSourceTermination && !retainTerminalSignal;
 		}
 
 		@Override
@@ -610,22 +636,27 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 			}
 			if (d) {
 				Throwable e = error;
+				// Subscribers are marked terminated before the connection is detached, so
+				// that isDisposed() is true by the time a new connection can replace this
+				// one. refCount relies on it to not join a terminated connection.
 				if (e != null && e != Exceptions.TERMINATED) {
-					if (parent.resetUponSourceTermination) {
+					PubSubInner<T>[] inners = terminate();
+					if (resetsUponTermination()) {
 						CONNECTION.compareAndSet(parent, this, null);
 						e = Exceptions.terminate(ERROR, this);
 					}
 					queue.clear();
-					for (PubSubInner<T> inner : terminate()) {
+					for (PubSubInner<T> inner : inners) {
 						inner.actual.onError(e);
 					}
 					return true;
 				}
 				else if (empty) {
-					if (parent.resetUponSourceTermination) {
+					PubSubInner<T>[] inners = terminate();
+					if (resetsUponTermination()) {
 						CONNECTION.compareAndSet(parent, this, null);
 					}
-					for (PubSubInner<T> inner : terminate()) {
+					for (PubSubInner<T> inner : inners) {
 						inner.actual.onComplete();
 					}
 					return true;
@@ -660,7 +691,9 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 		@Override
 		public boolean isDisposed() {
 			long state = this.state;
-			return isTerminated(state) || isCancelled(state);
+			// a source fused in SYNC mode terminates through drain(), which does not set
+			// the terminated state flag, so the subscribers array tells it instead
+			return isTerminated(state) || isCancelled(state) || subscribers == TERMINATED;
 		}
 
 		static void clearAndFinalize(PublishSubscriber<?> instance) {
