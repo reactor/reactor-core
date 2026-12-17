@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2015-2025 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 package reactor.core.publisher;
@@ -213,17 +202,18 @@ public class FluxReplayTest extends FluxOperatorTest<String, String> {
 	}
 
 	@Test
-	@Tag("slow")
 	void checkTimeCacheResubscribesAndCompletesAfterRepetitions() {
+		// each repetition takes at least 15ms (3 rounds of 5ms delays), so the cache
+		// expires several dozen times, at varying points of a repetition
 		Flux<Integer> flow = getSource2()
 				.doOnSubscribe(__ -> log.debug("Loading source..."))
-				.cache(Duration.ofMillis(200))
+				.cache(Duration.ofMillis(40))
 				.doOnSubscribe(__ -> log.debug("Pooling cycle starting..."))
 				.flatMap(this::process, 2)
-				.repeat(1000);
+				.repeat(200);
 
 		StepVerifier.create(flow)
-		            .expectNextCount(1001 * 5)
+		            .expectNextCount(201 * 5)
 		            .verifyComplete();
 	}
 

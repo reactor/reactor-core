@@ -13,56 +13,61 @@ jobs:
   prepare:
     # Notes on prepare: this job has no access to secrets, only github token and Develocity access key. As a result, all non-core actions are centralized here
     # This includes the tagging and drafting of release notes. Still, when possible we favor plain run of gradle tasks
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         test-type:
           - type: core
-            arguments: ":reactor-core:test --no-daemon"
+            arguments: ":reactor-core:test"
           - type: core-java21
-            arguments: ":reactor-core:java21Test --no-daemon"
-          - type: other
-            arguments: "check -x :reactor-core:test -x :reactor-core:java11Test -x :reactor-core:java21Test -x spotlessCheck -x :reactor-core:jcstress --no-daemon"
-    name: prepare - ${{ matrix.test-type.type }} tests
+            arguments: ":reactor-core:java21Test"
+          - type: integration
+            arguments: "integrationTests"
+          - type: static
+            arguments: "japicmp checkstyleNohttp"
+    name: prepare - ${{ matrix.test-type.type }} checks
     outputs:
       versionType: ${{ steps.version.outputs.versionType }}
       fullVersion: ${{ steps.version.outputs.fullVersion }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
     - name: Set up Ruby for asciidoctor-pdf
-      uses: ruby/setup-ruby@e81a8fa391b11a595c1b7ed84177cc0fe02faf83 # tag=v1
+      uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # tag=v1
       with:
         ruby-version: 3.3.0
     - name: Install asciidoctor-pdf / rouge
       run: gem install asciidoctor-pdf rouge
     - name: Setup JDK 8
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 8
     - name: Setup JDK 11
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 11
     - name: Setup Java 25
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 25
     - name: Setup JDK 21
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 21
     - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
       with:
         cache-provider: basic
+        # All jobs share one cache entry, which only the integration job writes: its tests
+        # compile the reactor-core tests, so it downloads what the core jobs need and more.
+        cache-read-only: ${{ matrix.test-type.type != 'integration' }}
     - name: configure gradle properties
       run: |
         mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
@@ -72,51 +77,52 @@ jobs:
       #we only run the qualifyVersionGha task so that no other console printing can hijack this step's output
       #output: versionType, fullVersion
       #fails if versionType is BAD, which interrupts the workflow
-      run: ./gradlew qualifyVersionGha
+      run: ./gradlew qualifyVersionGha --no-build-cache
     - name: run checks
       id: checks
       env:
         DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-      run: ./gradlew ${{ matrix.test-type.arguments }}
+        # milestones and releases are built from scratch, without reusing cached task outputs
+        BUILD_CACHE_FLAG: ${{ steps.version.outputs.versionType == 'SNAPSHOT' && '--build-cache' || '--no-build-cache' }}
+      run: ./gradlew ${{ matrix.test-type.arguments }} "$BUILD_CACHE_FLAG"
 
   #deploy the snapshot artifacts to Artifactory
   deploySnapshot:
     name: deploySnapshot
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     needs: [prepare]
     if: needs.prepare.outputs.versionType == 'SNAPSHOT'
     environment: snapshots
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
-    - name: Set up Ruby for asciidoctor-pdf
-      uses: ruby/setup-ruby@e81a8fa391b11a595c1b7ed84177cc0fe02faf83 # tag=v1
-      with:
-        ruby-version: 3.3.0
-    - name: Install asciidoctor-pdf / rouge
-      run: gem install asciidoctor-pdf rouge
     - name: Setup JDK 8
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 8
     - name: Setup JDK 11
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 11
     - name: Setup Java 25
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 25
     - name: Setup JDK 21
       if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # tag=v6.3.0
       with:
         distribution: 'temurin'
         java-version: 21
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+      with:
+        cache-provider: basic
+        cache-read-only: true
     - name: configure gradle properties
       run: |
         mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
@@ -127,174 +133,7 @@ jobs:
         ORG_GRADLE_PROJECT_artifactory_publish_username: ${{secrets.ARTIFACTORY_SNAPSHOT_USERNAME}}
         ORG_GRADLE_PROJECT_artifactory_publish_password: ${{secrets.ARTIFACTORY_PASSWORD}}
       run: |
-          ./gradlew -Dorg.gradle.parallel=false assemble artifactoryPublish -Partifactory_publish_contextUrl=https://repo.spring.io -Partifactory_publish_repoKey=libs-snapshot-local
+          ./gradlew artifactoryPublish -Partifactory_publish_contextUrl=https://repo.spring.io -Partifactory_publish_repoKey=libs-snapshot-local
 
-  #sign the milestone artifacts and deploy them to Artifactory
-  deployMilestone:
-    name: deployMilestone
-    runs-on: ubuntu-22.04
-    needs: [prepare]
-    if: needs.prepare.outputs.versionType == 'MILESTONE'
-    environment: releases
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
-    - name: Set up Ruby for asciidoctor-pdf
-      uses: ruby/setup-ruby@e81a8fa391b11a595c1b7ed84177cc0fe02faf83 # tag=v1
-      with:
-        ruby-version: 3.3.0
-    - name: Install asciidoctor-pdf / rouge
-      run: gem install asciidoctor-pdf rouge
-    - name: Setup JDK 8
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 8
-    - name: Setup JDK 11
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 11
-    - name: Setup Java 25
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 25
-    - name: Setup JDK 21
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 21
-    - name: configure gradle properties
-      run: |
-        mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
-        echo 'systemProp.user.name=spring-builds+github' >> ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties
-    - name: deploy
-      env:
-        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-        ORG_GRADLE_PROJECT_artifactory_publish_username: ${{secrets.ARTIFACTORY_USERNAME}}
-        ORG_GRADLE_PROJECT_artifactory_publish_password: ${{secrets.ARTIFACTORY_PASSWORD}}
-        ORG_GRADLE_PROJECT_signingKey: ${{secrets.SIGNING_KEY}}
-        ORG_GRADLE_PROJECT_signingPassword: ${{secrets.SIGNING_PASSPHRASE}}
-        ORG_GRADLE_PROJECT_sonatypeUsername: ${{secrets.SONATYPE_USERNAME}}
-        ORG_GRADLE_PROJECT_sonatypePassword: ${{secrets.SONATYPE_PASSWORD}}
-      run: |
-          ./gradlew -Dorg.gradle.parallel=false assemble sign artifactoryPublish -Partifactory_publish_contextUrl=https://repo.spring.io -Partifactory_publish_repoKey=libs-milestone-local publishMavenJavaPublicationToSonatypeRepository
-    - name: Stage the milestone
-      env:
-        ORG_GRADLE_PROJECT_sonatypeUsername: ${{secrets.SONATYPE_USERNAME}}
-        ORG_GRADLE_PROJECT_sonatypePassword: ${{secrets.SONATYPE_PASSWORD}}
-      run: |
-          GRADLE_PUBLISH_MAVEN_AUTHORIZATION=$(echo "${ORG_GRADLE_PROJECT_sonatypeUsername}:${ORG_GRADLE_PROJECT_sonatypePassword}" | base64)
-          echo "Searching for opened repository..."
-          REPOSITORY_RESPONSE=$(curl -s -X GET \
-          -H "Authorization: Bearer ${GRADLE_PUBLISH_MAVEN_AUTHORIZATION}" \
-          "https://ossrh-staging-api.central.sonatype.com/manual/search/repositories?state=open")
-          REPOSITORY_KEY=$(echo "${REPOSITORY_RESPONSE}" | grep -o '"key":"[^"]*"' | head -1 | cut -d':' -f2 | tr -d '"')
-          echo "Triggering uploading..."
-          curl -s -X POST \
-          -H "Authorization: Bearer ${GRADLE_PUBLISH_MAVEN_AUTHORIZATION}" \
-          "https://ossrh-staging-api.central.sonatype.com/manual/upload/repository/${REPOSITORY_KEY}?publishing_type=user_managed"
-
-  #sign the release artifacts and deploy them to Artifactory
-  deployRelease:
-    name: deployRelease
-    runs-on: ubuntu-22.04
-    needs: [prepare]
-    if: needs.prepare.outputs.versionType == 'RELEASE'
-    environment: releases
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
-    - name: Set up Ruby for asciidoctor-pdf
-      uses: ruby/setup-ruby@e81a8fa391b11a595c1b7ed84177cc0fe02faf83 # tag=v1
-      with:
-        ruby-version: 3.3.0
-    - name: Install asciidoctor-pdf / rouge
-      run: gem install asciidoctor-pdf rouge
-    - name: Setup JDK 8
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 8
-    - name: Setup JDK 11
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 11
-    - name: Setup Java 25
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 25
-    - name: Setup JDK 21
-      if: contains('main 3.8.x', github.base_ref)
-      uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # tag=v6.0.1
-      with:
-        distribution: 'temurin'
-        java-version: 21
-    - name: configure gradle properties
-      run: |
-        mkdir -p ${GRADLE_USER_HOME:-$HOME/.gradle}
-        echo 'systemProp.user.name=spring-builds+github' >> ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties
-    - name: deploy
-      env:
-        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-        ORG_GRADLE_PROJECT_artifactory_publish_username: ${{secrets.ARTIFACTORY_USERNAME}}
-        ORG_GRADLE_PROJECT_artifactory_publish_password: ${{secrets.ARTIFACTORY_PASSWORD}}
-        ORG_GRADLE_PROJECT_signingKey: ${{secrets.SIGNING_KEY}}
-        ORG_GRADLE_PROJECT_signingPassword: ${{secrets.SIGNING_PASSPHRASE}}
-        ORG_GRADLE_PROJECT_sonatypeUsername: ${{secrets.SONATYPE_USERNAME}}
-        ORG_GRADLE_PROJECT_sonatypePassword: ${{secrets.SONATYPE_PASSWORD}}
-      run: |
-          ./gradlew -Dorg.gradle.parallel=false assemble sign artifactoryPublish -Partifactory_publish_contextUrl=https://repo.spring.io  -Partifactory_publish_repoKey=libs-release-local publishMavenJavaPublicationToSonatypeRepository
-    - name: Stage the release
-      env:
-        ORG_GRADLE_PROJECT_sonatypeUsername: ${{secrets.SONATYPE_USERNAME}}
-        ORG_GRADLE_PROJECT_sonatypePassword: ${{secrets.SONATYPE_PASSWORD}}
-      run: |
-          GRADLE_PUBLISH_MAVEN_AUTHORIZATION=$(echo "${ORG_GRADLE_PROJECT_sonatypeUsername}:${ORG_GRADLE_PROJECT_sonatypePassword}" | base64)
-          echo "Searching for opened repository..."
-          REPOSITORY_RESPONSE=$(curl -s -X GET \
-          -H "Authorization: Bearer ${GRADLE_PUBLISH_MAVEN_AUTHORIZATION}" \
-          "https://ossrh-staging-api.central.sonatype.com/manual/search/repositories?state=open")
-          REPOSITORY_KEY=$(echo "${REPOSITORY_RESPONSE}" | grep -o '"key":"[^"]*"' | head -1 | cut -d':' -f2 | tr -d '"')
-          echo "Triggering uploading..."
-          curl -s -X POST \
-          -H "Authorization: Bearer ${GRADLE_PUBLISH_MAVEN_AUTHORIZATION}" \
-          "https://ossrh-staging-api.central.sonatype.com/manual/upload/repository/${REPOSITORY_KEY}?publishing_type=user_managed"
-
-  tagMilestone:
-    name: Tag milestone
-    needs: [ prepare, deployMilestone ]
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
-      - name: tag
-        run: |
-          git config --local user.name 'reactorbot'
-          git config --local user.email '32325210+reactorbot@users.noreply.github.com'
-          git tag -m "Release milestone ${{ needs.prepare.outputs.fullVersion }}" v${{ needs.prepare.outputs.fullVersion }} ${{ github.sha }}
-          git push --tags
-
-  tagRelease:
-    name: Tag release
-    needs: [ prepare, deployRelease ]
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v5
-      - name: tag
-        run: |
-          git config --local user.name 'reactorbot'
-          git config --local user.email '32325210+reactorbot@users.noreply.github.com'
-          git tag -m "Release version ${{ needs.prepare.outputs.fullVersion }}" v${{ needs.prepare.outputs.fullVersion }} ${{ github.sha }}
-          git push --tags
 # For Gradle configuration of signing, see https://docs.gradle.org/current/userguide/signing_plugin.html#sec:in-memory-keys
 # publishMavenJavaPublicationToSonatypeRepository only sends to a staging repository

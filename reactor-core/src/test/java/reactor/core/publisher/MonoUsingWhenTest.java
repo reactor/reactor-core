@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2018-2022 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 package reactor.core.publisher;
@@ -25,7 +14,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Subscription;
 import reactor.core.CoreSubscriber;
@@ -48,7 +36,6 @@ public class MonoUsingWhenTest {
 
 	// see https://github.com/reactor/reactor-core/issues/2836
 	@Test
-	@Tag("slow")
 	void cancelEarlyDoesNotLeak() throws InterruptedException {
 		Random random = new Random();
 		Releaseable releaseable = new Releaseable();
@@ -60,17 +47,23 @@ public class MonoUsingWhenTest {
 	}
 
 	private void runCancelEarlyDoesNotLeak(Random random, Releaseable releaseable) throws InterruptedException {
+		// the random cancellation point covers the resource acquisition (0-10ms),
+		// the resource usage (10-20ms) and the time after completion (20-40ms)
 		Mono<Long> mono = Mono.usingWhen(Mono.fromSupplier(() -> releaseable)
-		                                     .delayElement(Duration.ofMillis(50)).doOnNext(Releaseable::allocate),
-				it -> Mono.delay(Duration.ofMillis(50), Schedulers.boundedElastic()),
+		                                     .delayElement(Duration.ofMillis(10)).doOnNext(Releaseable::allocate),
+				it -> Mono.delay(Duration.ofMillis(10), Schedulers.boundedElastic()),
 				Releaseable::release);
 
 		CompletableFuture<Long> future = mono.toFuture();
 
-		Thread.sleep(random.nextInt(200));
+		Thread.sleep(random.nextInt(40));
 		future.cancel(true);
 
-		Awaitility.await().atMost(Duration.ofSeconds(10)).until(releaseable::isReleased);
+		Awaitility.await()
+		          .pollDelay(Duration.ZERO)
+		          .pollInterval(Duration.ofMillis(1))
+		          .atMost(Duration.ofSeconds(10))
+		          .until(releaseable::isReleased);
 	}
 
 	static class Releaseable {

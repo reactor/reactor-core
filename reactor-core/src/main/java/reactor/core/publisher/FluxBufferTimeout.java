@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2016-2026 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 package reactor.core.publisher;
@@ -294,9 +283,13 @@ final class FluxBufferTimeout<T, C extends Collection<? super T>> extends Intern
 								timer.schedule(this::bufferTimedOut, timeSpan, unit);
 						currentTimeoutTask.update(disposable);
 					} catch (RejectedExecutionException e) {
-						this.error = Operators.onRejectedExecution(e, subscription, null, t, actual.currentContext());
-						previousState = forceAddWork(this,
-								BufferTimeoutWithBackpressureSubscriber::setTerminated);
+						// A cancelled subscriber has its worker disposed by drain. The
+						// element is already enqueued, so the drain below discards it.
+						if (!isCancelled(this.state)) {
+							this.error = Operators.onRejectedExecution(e, subscription, null, t, actual.currentContext());
+							previousState = forceAddWork(this,
+									BufferTimeoutWithBackpressureSubscriber::setTerminated);
+						}
 					}
 				}
 			} else {
@@ -403,6 +396,9 @@ final class FluxBufferTimeout<T, C extends Collection<? super T>> extends Intern
 						trace(logger, "Discarding entire queue of " + queue.size());
 					}
 					Operators.onDiscardQueueWithClear(queue, currentContext(), null);
+					// Disposed while holding WIP rather than in cancel(), so that a drain
+					// running concurrently cannot reschedule a timeout on the worker.
+					timer.dispose();
 					currentState = tryClearWip(this, currentState);
 					if (!hasWorkInProgress(currentState)) {
 						return;
@@ -469,6 +465,7 @@ final class FluxBufferTimeout<T, C extends Collection<? super T>> extends Intern
 						} else if (queue.isEmpty()) {
 							actual.onComplete();
 						}
+						timer.dispose();
 					}
 
 					if (consumed > 0) {

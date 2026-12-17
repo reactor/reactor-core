@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2015-2023 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 package reactor.core.publisher;
@@ -23,6 +12,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -515,8 +505,10 @@ class FluxCreateTest {
 
 	@Test
 	void fluxCreateSerializedConcurrent() {
-		Scheduler.Worker w1 = Schedulers.boundedElastic().createWorker();
-		Scheduler.Worker w2 = Schedulers.boundedElastic().createWorker();
+		Scheduler s1 = Schedulers.newSingle("fluxCreateSerializedConcurrent-1");
+		Scheduler s2 = Schedulers.newSingle("fluxCreateSerializedConcurrent-2");
+		Scheduler.Worker w1 = s1.createWorker();
+		Scheduler.Worker w2 = s2.createWorker();
 		CountDownLatch latch = new CountDownLatch(1);
 		CountDownLatch latch2 = new CountDownLatch(1);
 		AtomicReference<Thread> ref = new AtomicReference<>();
@@ -526,7 +518,7 @@ class FluxCreateTest {
 		Flux<String> created = Flux.create(serialized -> {
 			w1.schedule(() -> serialized.next("test1"));
 			try {
-				latch2.await();
+				assertThat(latch2.await(5, TimeUnit.SECONDS)).as("latch2").isTrue();
 			}
 			catch (InterruptedException e) {
 				fail("unexpected InterruptedException");
@@ -547,7 +539,7 @@ class FluxCreateTest {
 				            ref.set(Thread.currentThread());
 				            latch2.countDown();
 				            try {
-					            latch.await();
+					            assertThat(latch.await(5, TimeUnit.SECONDS)).as("latch").isTrue();
 				            }
 				            catch (InterruptedException e) {
 					            fail("Unexpected InterruptedException");
@@ -561,11 +553,12 @@ class FluxCreateTest {
 				            assertThat(ref).hasValue(Thread.currentThread());
 				            assertThat(s).isEqualTo("test3");
 			            })
-			            .verifyComplete();
+			            .expectComplete()
+			            .verify(Duration.ofSeconds(10));
 		}
 		finally {
-			w1.dispose();
-			w2.dispose();
+			s1.dispose();
+			s2.dispose();
 		}
 	}
 
@@ -1137,8 +1130,9 @@ class FluxCreateTest {
 
 		StepVerifier.create(created.take(count, false).publishOn(Schedulers.parallel(), 1000))
 		            .expectNextCount(count)
+		            .as(overflowStrategy + (slowProducer ? " with slow producer" : " with fast producer"))
 		            .expectComplete()
-		            .verify();
+		            .verify(Duration.ofSeconds(10));
 	}
 
 	private static class TestQueue {
@@ -1166,14 +1160,22 @@ class FluxCreateTest {
 		}
 
 		void generateAsync(int requested, boolean slowProducer) {
-			if (slowProducer) {
-				for (int i = 0; i < 10; i++)
-					executor.schedule(() -> generate(requested / 10), i, TimeUnit.MILLISECONDS);
-				if (requested % 10 != 0)
-					executor.schedule(() -> generate(requested % 10), 11, TimeUnit.MILLISECONDS);
+			try {
+				if (slowProducer) {
+					for (int i = 0; i < 10; i++)
+						executor.schedule(() -> generate(requested / 10), i, TimeUnit.MILLISECONDS);
+					if (requested % 10 != 0)
+						executor.schedule(() -> generate(requested % 10), 11, TimeUnit.MILLISECONDS);
+				}
+				else {
+					executor.submit(() -> generate(requested * 2));
+				}
 			}
-			else {
-				executor.submit(() -> generate(requested * 2));
+			catch (RejectedExecutionException e) {
+				// a request racing with take() cancelling the sink arrives after onDispose
+				// closed the executor; the exception would escape request() and abort the
+				// publishOn drain loop before it delivers onComplete
+				return;
 			}
 			pushToSink();
 		}

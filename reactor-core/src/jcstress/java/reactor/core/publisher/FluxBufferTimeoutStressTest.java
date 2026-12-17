@@ -1,17 +1,6 @@
 /*
- * Copyright (c) 2023-2025 VMware Inc. or its affiliates, All Rights Reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Copyright and licensing information for this source code can be found in
+ * the NOTICE and LICENSE files distributed with this project.
  */
 
 package reactor.core.publisher;
@@ -33,6 +22,7 @@ import org.openjdk.jcstress.annotations.Outcome;
 import org.openjdk.jcstress.annotations.State;
 import org.openjdk.jcstress.infra.results.LLL_Result;
 import org.openjdk.jcstress.infra.results.LL_Result;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.util.FastLogger;
 import reactor.test.scheduler.VirtualTimeScheduler;
 
@@ -52,8 +42,10 @@ public class FluxBufferTimeoutStressTest {
 
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>();
 
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		final StressSubscription<Long> subscription = new StressSubscription<>(bufferTimeoutSubscriber);
 
@@ -77,6 +69,10 @@ public class FluxBufferTimeoutStressTest {
 		public void arbiter(LL_Result result) {
 			result.r1 = subscriber.onNextCalls.get();
 			result.r2 = subscription.requestsCount.get();
+
+			if (!worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed; result=" + result);
+			}
 
 			if (subscriber.onCompleteCalls.get() != 1) {
 				fail(fastLogger,
@@ -110,8 +106,10 @@ public class FluxBufferTimeoutStressTest {
 
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>();
 
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		final StressSubscription<Long> subscription = new StressSubscription<>(bufferTimeoutSubscriber);
 
@@ -143,6 +141,10 @@ public class FluxBufferTimeoutStressTest {
 		public void arbiter(LL_Result result) {
 			result.r1 = subscriber.onNextCalls.get();
 			result.r2 = subscription.requestsCount.get();
+
+			if (!worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed; result=" + result);
+			}
 
 			if (subscriber.onCompleteCalls.get() != 1) {
 				fail(fastLogger, "unexpected completion: " + subscriber.onCompleteCalls.get());
@@ -182,8 +184,10 @@ public class FluxBufferTimeoutStressTest {
 
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>(1);
 
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		Sinks.Many<Long> proxy = Sinks.unsafe().many().unicast().onBackpressureBuffer();
 
@@ -234,6 +238,10 @@ public class FluxBufferTimeoutStressTest {
 			result.r2 = subscriber.onCompleteCalls.get();
 			result.r3 = requested.get();
 
+			if (subscriber.onCompleteCalls.get() == 1 && !worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed after completion; result=" + result);
+			}
+
 			if (!allValuesHandled(fastLogger, 4, emptyList(), subscriber.receivedValues)) {
 				fail(fastLogger, "minimum set of values not delivered");
 			}
@@ -278,8 +286,10 @@ public class FluxBufferTimeoutStressTest {
 
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>();
 
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		final StressSubscription<Long> subscription = new StressSubscription<>(bufferTimeoutSubscriber);
 
@@ -304,6 +314,13 @@ public class FluxBufferTimeoutStressTest {
 			result.r1 = subscriber.onNextCalls.get();
 			result.r2 = subscriber.onCompleteCalls.get();
 			result.r3 = subscription.requestsCount.get();
+
+			if (!worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed; result=" + result);
+			}
+			if (subscriber.onErrorCalls.get() != 0) {
+				fail(fastLogger, "unexpected error after cancel " + subscriber.error);
+			}
 
 			if (subscriber.onCompleteCalls.get() > 1) {
 				fail(fastLogger, "unexpected completion " + subscriber.onCompleteCalls.get());
@@ -336,8 +353,10 @@ public class FluxBufferTimeoutStressTest {
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>(1);
 
 		final FastLogger fastLogger = new FastLogger(getClass().getName());
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		Sinks.Many<Long> proxy = Sinks.unsafe().many().unicast().onBackpressureBuffer();
 		AtomicLong emits = new AtomicLong();
@@ -374,6 +393,13 @@ public class FluxBufferTimeoutStressTest {
 			result.r1 = subscriber.onNextCalls.get();
 			result.r2 = subscriber.onCompleteCalls.get();
 			result.r3 = requested.get();
+
+			if (!worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed; result=" + result);
+			}
+			if (subscriber.onErrorCalls.get() != 0) {
+				fail(fastLogger, "unexpected error after cancel " + subscriber.error);
+			}
 
 			if (subscriber.onCompleteCalls.get() > 1) {
 				fail(fastLogger, "unexpected completion " + subscriber.onCompleteCalls.get());
@@ -415,8 +441,10 @@ public class FluxBufferTimeoutStressTest {
 
 		final StressSubscriber<List<Long>> subscriber = new StressSubscriber<>();
 
+		final Scheduler.Worker worker = virtualTimeScheduler.createWorker();
+
 		final FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<Long, List<Long>> bufferTimeoutSubscriber =
-				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, virtualTimeScheduler.createWorker(), bufferSupplier(), fastLogger);
+				new FluxBufferTimeout.BufferTimeoutWithBackpressureSubscriber<>(subscriber, 2, 1, TimeUnit.SECONDS, worker, bufferSupplier(), fastLogger);
 
 		final StressSubscription<Long> subscription = new StressSubscription<>(bufferTimeoutSubscriber);
 
@@ -446,6 +474,13 @@ public class FluxBufferTimeoutStressTest {
 			result.r1 = subscriber.onNextCalls.get();
 			result.r2 = subscriber.onCompleteCalls.get();
 			result.r3 = subscription.requestsCount.get();
+
+			if (!worker.isDisposed()) {
+				fail(fastLogger, "worker not disposed; result=" + result);
+			}
+			if (subscriber.onErrorCalls.get() != 0) {
+				fail(fastLogger, "unexpected error after cancel " + subscriber.error);
+			}
 
 			if (subscriber.onCompleteCalls.get() > 1) {
 				fail(fastLogger,
