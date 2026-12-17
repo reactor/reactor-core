@@ -10,10 +10,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -1197,4 +1201,353 @@ public class FluxWindowPredicateTest extends
 		test.cancel();
 		Assertions.assertThat(test.scan(Scannable.Attr.CANCELLED)).isTrue();
     }
+
+	// A window queue that cancels the window at a chosen point, which puts the cancel()
+	// of a concurrent subscriber between two steps of the thread that delivers elements.
+	static final class CancellingQueue extends ConcurrentLinkedQueue<Integer> {
+
+		final AtomicReference<Subscription> windowSubscription = new AtomicReference<>();
+		boolean cancelAfterPoll;
+		boolean cancelBeforeOffer;
+
+		@Override
+		public Integer poll() {
+			Integer v = super.poll();
+			if (v != null && cancelAfterPoll) {
+				windowSubscription.get().cancel();
+			}
+			return v;
+		}
+
+		@Override
+		public boolean offer(Integer v) {
+			if (cancelBeforeOffer) {
+				windowSubscription.get().cancel();
+			}
+			return super.offer(v);
+		}
+	}
+
+	@Test
+	public void windowDiscardsPolledElementWhenCancelledDuringDrain() {
+		List<Integer> received = new CopyOnWriteArrayList<>();
+		List<Integer> discarded = new CopyOnWriteArrayList<>();
+		CancellingQueue queue = new CancellingQueue();
+		queue.cancelAfterPoll = true;
+
+		new FluxWindowPredicate<>(Flux.just(1, 2, 3), Queues.small(), () -> queue,
+				Queues.SMALL_BUFFER_SIZE, i -> false, Mode.UNTIL)
+				.flatMap(w -> w.hide().doOnSubscribe(queue.windowSubscription::set))
+				.doOnDiscard(Integer.class, discarded::add)
+				.subscribe(received::add);
+
+		assertThat(received).isEmpty();
+		assertThat(queue).isEmpty();
+		assertThat(discarded).containsExactly(1, 2, 3);
+	}
+
+	@Test
+	public void windowDiscardsElementOfferedAfterCancel() {
+		List<Integer> received = new CopyOnWriteArrayList<>();
+		List<Integer> discarded = new CopyOnWriteArrayList<>();
+		CancellingQueue queue = new CancellingQueue();
+		Sinks.Many<Integer> source = Sinks.many().unicast().onBackpressureBuffer();
+
+		new FluxWindowPredicate<>(source.asFlux(), Queues.small(), () -> queue,
+				Queues.SMALL_BUFFER_SIZE, i -> false, Mode.UNTIL)
+				.flatMap(w -> w.hide().doOnSubscribe(queue.windowSubscription::set))
+				.doOnDiscard(Integer.class, discarded::add)
+				.subscribe(received::add);
+
+		source.emitNext(1, FAIL_FAST);
+		// the main has checked that the window is not cancelled when the window enqueues 2
+		queue.cancelBeforeOffer = true;
+		source.emitNext(2, FAIL_FAST);
+		queue.cancelBeforeOffer = false;
+		source.emitNext(3, FAIL_FAST);
+
+		assertThat(received).containsExactly(1);
+		assertThat(queue).isEmpty();
+		assertThat(discarded).containsExactly(2, 3);
+	}
+
+	@Test
+	public void fusedWindowDiscardsWithSubscriberContextAfterCompletion() {
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		Context discardContext = Operators.enableOnDiscard(Context.empty(), discarded::add);
+		AtomicReference<Fuseable.QueueSubscription<Integer>> window = new AtomicReference<>();
+		Sinks.Many<Integer> source = Sinks.many().unicast().onBackpressureBuffer();
+
+		new FluxWindowPredicate<>(source.asFlux(), Queues.small(), Queues.unbounded(),
+				Queues.SMALL_BUFFER_SIZE, i -> i == 2, Mode.UNTIL)
+				.subscribe(w -> w.subscribe(new CoreSubscriber<Integer>() {
+					@Override
+					@SuppressWarnings("unchecked")
+					public void onSubscribe(Subscription s) {
+						Fuseable.QueueSubscription<Integer> qs = (Fuseable.QueueSubscription<Integer>) s;
+						assertThat(qs.requestFusion(Fuseable.ASYNC)).isEqualTo(Fuseable.ASYNC);
+						window.set(qs);
+					}
+
+					@Override
+					public void onNext(Integer ignored) {
+					}
+
+					@Override
+					public void onError(Throwable t) {
+					}
+
+					@Override
+					public void onComplete() {
+					}
+
+					@Override
+					public Context currentContext() {
+						return discardContext;
+					}
+				}));
+
+		source.emitNext(1, FAIL_FAST);
+		source.emitNext(2, FAIL_FAST); // completes the window
+
+		// the subscriber has not polled yet; as an ASYNC-fused subscriber it clears the
+		// queue when it cancels
+		window.get().cancel();
+		window.get().clear();
+
+		assertThat(discarded).containsExactly(1, 2);
+	}
+
+	@Test
+	public void windowKeepsOnlyTheDiscardHookWithoutSubscriber() {
+		Consumer<Object> mainHook = o -> {};
+		Consumer<Object> windowHook = o -> {};
+		AtomicReference<Context> beforeSubscription = new AtomicReference<>();
+		AtomicReference<FluxWindowPredicate.WindowFlux<Integer>> window = new AtomicReference<>();
+
+		new FluxWindowPredicate<>(Flux.just(1), Queues.small(), Queues.unbounded(),
+				Queues.SMALL_BUFFER_SIZE, i -> false, Mode.UNTIL)
+				.subscribe(new BaseSubscriber<Flux<Integer>>() {
+					@Override
+					protected void hookOnNext(Flux<Integer> w) {
+						FluxWindowPredicate.WindowFlux<Integer> wf = (FluxWindowPredicate.WindowFlux<Integer>) w;
+						window.set(wf);
+						beforeSubscription.set(wf.ctx);
+						w.subscribe(new BaseSubscriber<Integer>() {
+							@Override
+							public Context currentContext() {
+								return Context.of("window", "value", Hooks.KEY_ON_DISCARD, windowHook);
+							}
+						});
+					}
+
+					@Override
+					public Context currentContext() {
+						return Context.of("main", "value", Hooks.KEY_ON_DISCARD, mainHook);
+					}
+				});
+
+		assertThat(beforeSubscription.get().size()).isOne();
+		assertThat(beforeSubscription.get().<Object>get(Hooks.KEY_ON_DISCARD)).isSameAs(mainHook);
+		assertThat(window.get().ctx.size()).isOne();
+		assertThat(window.get().ctx.<Object>get(Hooks.KEY_ON_DISCARD)).isSameAs(windowHook);
+	}
+
+	@Test
+	public void fusedMainClearCancelsQueuedWindows() {
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		Context discardContext = Operators.enableOnDiscard(Context.empty(), discarded::add);
+		AtomicReference<Fuseable.QueueSubscription<Flux<Integer>>> main = new AtomicReference<>();
+		TestPublisher<Integer> source = TestPublisher.create();
+
+		new FluxWindowPredicate<>(source.flux(), Queues.small(), Queues.unbounded(),
+				Queues.SMALL_BUFFER_SIZE, i -> true, Mode.UNTIL)
+				.subscribe(new CoreSubscriber<Flux<Integer>>() {
+					@Override
+					@SuppressWarnings("unchecked")
+					public void onSubscribe(Subscription s) {
+						Fuseable.QueueSubscription<Flux<Integer>> qs = (Fuseable.QueueSubscription<Flux<Integer>>) s;
+						assertThat(qs.requestFusion(Fuseable.ASYNC)).isEqualTo(Fuseable.ASYNC);
+						main.set(qs);
+					}
+
+					@Override
+					public void onNext(Flux<Integer> ignored) {
+					}
+
+					@Override
+					public void onError(Throwable t) {
+					}
+
+					@Override
+					public void onComplete() {
+					}
+
+					@Override
+					public Context currentContext() {
+						return discardContext;
+					}
+				});
+
+		source.next(1, 2, 3);
+		main.get().cancel();
+		main.get().clear();
+
+		assertThat(discarded).containsExactly(1, 2, 3);
+		source.assertCancelled();
+	}
+
+	@Test
+	public void mainCancelledWhileEmittingCancelsWindowsNotYetEmitted() {
+		List<Integer> received = new CopyOnWriteArrayList<>();
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		TestPublisher<Integer> source = TestPublisher.create();
+		BaseSubscriber<Flux<Integer>> subscriber = new BaseSubscriber<Flux<Integer>>() {
+			@Override
+			protected void hookOnSubscribe(Subscription subscription) {
+			}
+
+			@Override
+			protected void hookOnNext(Flux<Integer> w) {
+				w.subscribe(received::add);
+				// the drain loop of the main still holds the windows of 3, 4 and 5, 6
+				cancel();
+			}
+		};
+
+		source.flux()
+		      .windowUntil(i -> i % 2 == 0)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe(subscriber);
+
+		source.next(1, 2, 3, 4, 5, 6);
+		subscriber.request(1);
+
+		assertThat(received).containsExactly(1, 2);
+		// these windows never reached a subscriber, so the main's discard hook applies
+		assertThat(discarded).containsExactly(3, 4, 5, 6);
+		source.assertCancelled();
+	}
+
+	@Test
+	public void elementInFlightWhenLastWindowClosesAfterMainCancelIsDiscarded() {
+		List<Integer> received = new CopyOnWriteArrayList<>();
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		TestPublisher<Integer> source =
+				TestPublisher.createNoncompliant(TestPublisher.Violation.DEFER_CANCELLATION);
+
+		source.flux()
+		      .windowUntil(i -> i == 2)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe(new BaseSubscriber<Flux<Integer>>() {
+			      @Override
+			      protected void hookOnNext(Flux<Integer> w) {
+				      w.subscribe(received::add);
+				      cancel();
+			      }
+		      });
+
+		// 2 closes the only open window, so the main cancels the source
+		source.next(1, 2);
+		source.assertCancelled();
+		// the source had already sent 3 when it saw the cancellation
+		source.next(3);
+
+		assertThat(received).containsExactly(1, 2);
+		assertThat(discarded).containsExactly(3);
+	}
+
+	@Test
+	public void cutBeforeElementIsDiscardedWhenMainIsCancelled() {
+		List<Integer> received = new CopyOnWriteArrayList<>();
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		TestPublisher<Integer> source = TestPublisher.create();
+
+		source.flux()
+		      .windowUntil(i -> i == 2, true)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe(new BaseSubscriber<Flux<Integer>>() {
+			      @Override
+			      protected void hookOnNext(Flux<Integer> w) {
+				      w.subscribe(received::add);
+				      cancel();
+			      }
+		      });
+
+		// 2 would open a new window, which the cancelled main no longer creates
+		source.next(1, 2);
+
+		assertThat(received).containsExactly(1);
+		assertThat(discarded).containsExactly(2);
+		source.assertCancelled();
+	}
+
+	@Test
+	public void windowTakenByMainIsCancelledWhenMainIsCancelledConcurrently() {
+		List<Object> discarded = new CopyOnWriteArrayList<>();
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<Subscription> mainSubscription = new AtomicReference<>();
+		// cancels the main right after its drain loop took a window out of the queue,
+		// as a subscriber that cancels on another thread can do
+		Queue<Flux<Integer>> mainQueue = new ConcurrentLinkedQueue<Flux<Integer>>() {
+			@Override
+			public Flux<Integer> poll() {
+				Flux<Integer> w = super.poll();
+				if (w != null) {
+					mainSubscription.get().cancel();
+				}
+				return w;
+			}
+		};
+		BaseSubscriber<Flux<Integer>> subscriber = new BaseSubscriber<Flux<Integer>>() {
+			@Override
+			protected void hookOnSubscribe(Subscription subscription) {
+			}
+
+			@Override
+			protected void hookOnNext(Flux<Integer> w) {
+				fail("the window was emitted after cancellation");
+			}
+		};
+		mainSubscription.set(subscriber);
+
+		new FluxWindowPredicate<>(source.flux(), () -> mainQueue, Queues.unbounded(),
+				Queues.SMALL_BUFFER_SIZE, i -> false, Mode.UNTIL)
+				.doOnDiscard(Integer.class, discarded::add)
+				.subscribe(subscriber);
+
+		source.next(1);
+		subscriber.request(1);
+
+		assertThat(discarded).containsExactly(1);
+		source.assertCancelled();
+	}
+
+	@Test
+	public void sourceIsCancelledWhenLastWindowIsCancelledAfterMainCancelledWhileEmitting() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<BaseSubscriber<Integer>> windowSubscriber = new AtomicReference<>();
+
+		source.flux()
+		      .windowUntil(i -> false)
+		      .subscribe(new BaseSubscriber<Flux<Integer>>() {
+			      @Override
+			      protected void hookOnNext(Flux<Integer> w) {
+				      BaseSubscriber<Integer> ws = new BaseSubscriber<Integer>() {
+				      };
+				      windowSubscriber.set(ws);
+				      w.subscribe(ws);
+				      // the drain loop of the main is running
+				      cancel();
+			      }
+		      });
+
+		source.next(1);
+		// the window is still open
+		source.assertNotCancelled();
+
+		windowSubscriber.get().cancel();
+
+		source.assertCancelled();
+	}
 }
