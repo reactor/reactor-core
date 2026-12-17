@@ -10,6 +10,7 @@ import java.util.Queue;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -99,12 +100,18 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		return super.scanUnsafe(key);
 	}
 
+	static Context discardHookOnly(Context context) {
+		Consumer<Object> hook = context.getOrDefault(Hooks.KEY_ON_DISCARD, null);
+		return hook == null ? Context.empty() : Context.of(Hooks.KEY_ON_DISCARD, hook);
+	}
+
 	static final class WindowPredicateMain<T>
 			implements Fuseable.QueueSubscription<Flux<T>>,
 			           InnerOperator<T, Flux<T>> {
 
 		final CoreSubscriber<? super Flux<T>> actual;
 		final Context                         ctx;
+		final Context                         discardContext;
 
 		final Supplier<? extends Queue<T>> groupQueueSupplier;
 
@@ -162,6 +169,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				Mode mode) {
 			this.actual = actual;
 			this.ctx = actual.currentContext();
+			this.discardContext = discardHookOnly(ctx);
 			this.queue = queue;
 			this.groupQueueSupplier = groupQueueSupplier;
 			this.prefetch = prefetch;
@@ -209,7 +217,12 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			}
 			WindowFlux<T> g = window;
 
-			assert g != null : "window should not be null in onNext";
+			if (g == null) {
+				// The main is cancelled and its last window has terminated, so the
+				// upstream is cancelled too and t was already in flight.
+				Operators.onDiscard(t, ctx);
+				return;
+			}
 
 			boolean match;
 			try {
@@ -245,6 +258,10 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					g.onNext(t);
 					handleDeferredWindow(g, t);
 					drain();
+				}
+				else {
+					// the main is cancelled, so no window opens for t
+					Operators.onDiscard(t, ctx);
 				}
 			}
 			else if (mode == Mode.WHILE && !match) {
@@ -367,14 +384,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				else if (!outputFused) {
 					if (WIP.getAndIncrement(this) == 0) {
 						// remove queued up but unobservable groups from the mapping
-						Flux<T> g;
-						WindowFlux<T> w = window;
-						while ((g = queue.poll()) != null) {
-							((WindowFlux<T>) g).cancel();
-						}
-						if (w != null && w.deferred) {
-							w.cancel();
-						}
+						cancelUnemittedWindows(queue);
 
 						if (WIP.decrementAndGet(this) == 0) {
 							if (!done && WINDOW_COUNT.get(this) == 0) {
@@ -436,7 +446,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			for (; ; ) {
 
 				if (cancelled != 0) {
-					q.clear();
+					clear();
 					return;
 				}
 
@@ -479,6 +489,14 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					Flux<T> v = q.poll();
 					boolean empty = v == null;
 
+					if (cancelled != 0) {
+						// v has left the queue, so cancelUnemittedWindows does not reach it
+						if (v != null) {
+							((WindowFlux<T>) v).cancel();
+						}
+						break;
+					}
+
 					if (checkTerminated(d, empty, a, q)) {
 						return;
 					}
@@ -492,18 +510,25 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					e++;
 				}
 
-				if (e == r) {
-					if (checkTerminated(done, q.isEmpty(), a, q)) {
-						return;
-					}
+				if (cancelled != 0) {
+					// The loop goes on after cancellation, so that a window queued later
+					// is cancelled too.
+					cancelUnemittedWindows(q);
 				}
+				else {
+					if (e == r) {
+						if (checkTerminated(done, q.isEmpty(), a, q)) {
+							return;
+						}
+					}
 
-				if (e != 0L) {
+					if (e != 0L) {
 
-					s.request(e);
+						s.request(e);
 
-					if (r != Long.MAX_VALUE) {
-						REQUESTED.addAndGet(this, -e);
+						if (r != Long.MAX_VALUE) {
+							REQUESTED.addAndGet(this, -e);
+						}
 					}
 				}
 
@@ -519,14 +544,10 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				Subscriber<?> a,
 				Queue<Flux<T>> q) {
 
-			if (cancelled != 0) {
-				q.clear();
-				return true;
-			}
 			if (d) {
 				Throwable e = error;
 				if (e != null && e != Exceptions.TERMINATED) {
-					queue.clear();
+					cancelUnemittedWindows(q);
 					signalAsyncError();
 					return true;
 				}
@@ -537,6 +558,20 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			}
 
 			return false;
+		}
+
+		void cancelUnemittedWindows(Queue<Flux<T>> q) {
+			// A window that has not reached the subscriber holds a share of the window
+			// count, and the queued ones hold elements too. Only its cancellation releases
+			// both.
+			WindowFlux<T> deferred = window;
+			Flux<T> w;
+			while ((w = q.poll()) != null) {
+				((WindowFlux<T>) w).cancel();
+			}
+			if (deferred != null && deferred.deferred) {
+				deferred.cancel();
+			}
 		}
 
 		@Override
@@ -556,7 +591,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 
 		@Override
 		public void clear() {
-			queue.clear();
+			cancelUnemittedWindows(queue);
 		}
 
 		@Override
@@ -594,7 +629,10 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 						CoreSubscriber.class,
 						"actual");
 
-		volatile Context ctx = Context.empty();
+		// The context of the subscriber, or only the discard hook when there is no
+		// subscriber. Until a subscriber arrives, the main that created the window owns
+		// its elements, so the discard hook of the main applies.
+		volatile Context ctx;
 
 		volatile boolean cancelled;
 
@@ -624,6 +662,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				WindowPredicateMain<T> parent) {
 			this.queue = queue;
 			this.parent = parent;
+			this.ctx = parent.discardContext;
 			this.deferred = true;
 		}
 
@@ -641,23 +680,30 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			}
 		}
 
-		void drainRegular(Subscriber<? super T> a) {
+		void drainRegular() {
 			int missed = 1;
 
 			final Queue<T> q = queue;
 
 			for (; ; ) {
 
+				Subscriber<? super T> a = actual;
 				long r = requested;
 				long e = 0L;
 
-				while (r != e) {
+				while (a != null && r != e) {
 					boolean d = done;
 
 					T t = q.poll();
 					boolean empty = t == null;
 
-					if (checkTerminated(d, empty, a, q)) {
+					if (cancelled) {
+						// t has left the queue, so the discard of the queue does not include it
+						Operators.onDiscard(t, ctx);
+						break;
+					}
+
+					if (checkTerminated(d, empty, a)) {
 						return;
 					}
 
@@ -670,19 +716,29 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					e++;
 				}
 
-				if (r == e) {
-					if (checkTerminated(done, q.isEmpty(), a, q)) {
-						return;
+				if (cancelled) {
+					// The loop goes on after cancellation, so that an element which the
+					// main offers later is discarded too.
+					if (actual != null) {
+						releaseSubscriber();
 					}
+					Operators.onDiscardQueueWithClear(q, ctx, null);
 				}
-
-				if (e != 0) {
-					WindowPredicateMain<T> main = parent;
-					if (main != null) {
-						main.s.request(e);
+				else if (a != null) {
+					if (r == e) {
+						if (checkTerminated(done, q.isEmpty(), a)) {
+							return;
+						}
 					}
-					if (r != Long.MAX_VALUE) {
-						REQUESTED.addAndGet(this, -e);
+
+					if (e != 0) {
+						WindowPredicateMain<T> main = parent;
+						if (main != null) {
+							main.s.request(e);
+						}
+						if (r != Long.MAX_VALUE) {
+							REQUESTED.addAndGet(this, -e);
+						}
 					}
 				}
 
@@ -702,8 +758,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 
 				if (cancelled) {
 					Operators.onDiscardQueueWithClear(q, ctx, null);
-					ctx = Context.empty();
-					actual = null;
+					releaseSubscriber();
 					return;
 				}
 
@@ -712,8 +767,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				a.onNext(null);
 
 				if (d) {
-					ctx = Context.empty();
-					actual = null;
+					releaseSubscriber();
 
 					Throwable ex = error;
 					if (ex != null) {
@@ -734,31 +788,28 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 
 		void drain() {
 			Subscriber<? super T> a = actual;
-			if (a != null) {
-				if (WIP.getAndIncrement(this) != 0) {
-					return;
-				}
-
-				if (enableOperatorFusion) {
+			if (enableOperatorFusion) {
+				if (a != null && WIP.getAndIncrement(this) == 0) {
 					drainFused(a);
 				}
-				else {
-					drainRegular(a);
-				}
+			}
+			// a cancelled window discards its elements also when it has no subscriber
+			else if ((a != null || cancelled) && WIP.getAndIncrement(this) == 0) {
+				drainRegular();
 			}
 		}
 
-		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, Queue<?> q) {
-			if (cancelled) {
-				Operators.onDiscardQueueWithClear(q, ctx, null);
-				ctx = Context.empty();
-				actual = null;
-				return true;
-			}
+		void releaseSubscriber() {
+			// A fused subscriber can clear the queue after termination, so the discard
+			// hook stays.
+			ctx = discardHookOnly(ctx);
+			actual = null;
+		}
+
+		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a) {
 			if (d && empty) {
 				Throwable e = error;
-				ctx = Context.empty();
-				actual = null;
+				releaseSubscriber();
 				if (e != null) {
 					a.onError(e);
 				}
@@ -815,9 +866,9 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		@Override
 		public void subscribe(CoreSubscriber<? super T> actual) {
 			if (once == 0 && ONCE.compareAndSet(this, 0, 1)) {
+				ctx = actual.currentContext();
 				actual.onSubscribe(this);
 				ACTUAL.lazySet(this, actual);
-				ctx = actual.currentContext();
 				drain();
 			}
 			else {
@@ -846,7 +897,10 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 					PARENT.compareAndSet(this, r, null)) {
 
 				if (WindowPredicateMain.WINDOW_COUNT.decrementAndGet(r) == 0) {
-					r.cancel();
+					// The main has released its own share, so it is cancelled or
+					// terminated and only the upstream remains to be cancelled.
+					r.s.cancel();
+					r.cleanup();
 				}
 				else {
 					r.s.request(1);
@@ -854,9 +908,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			}
 
 			if (!enableOperatorFusion) {
-				if (WIP.getAndIncrement(this) == 0) {
-					Operators.onDiscardQueueWithClear(queue, ctx, null);
-				}
+				drain();
 			}
 
 		}
