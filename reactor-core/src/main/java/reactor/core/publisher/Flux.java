@@ -3532,6 +3532,9 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 *   Completion and Error will also be replayed until {@code ttl} triggers in which case
 	 *   the next {@link Subscriber} will start over a new subscription.
 	 * <p>
+	 *   With a history of 0, the {@code ttl} is ignored and the terminal signal is replayed
+	 *   to every later {@link Subscriber}.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/cacheWithTtlAndMaxLimitForFlux.svg" alt="">
 	 *
 	 * @param history number of elements retained in cache
@@ -3550,6 +3553,9 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * <p>
 	 *   Completion and Error will also be replayed until {@code ttl} triggers in which case
 	 *   the next {@link Subscriber} will start over a new subscription.
+	 * <p>
+	 *   With a history of 0, the {@code ttl} is ignored and the terminal signal is replayed
+	 *   to every later {@link Subscriber}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/cacheWithTtlAndMaxLimitForFlux.svg"
 	 * alt="">
@@ -7544,6 +7550,10 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * {@link Subscriber} is missing demand (requested = 0), multicast will pause
 	 * pushing/pulling.
 	 * <p>
+	 * Once the source has terminated, a new subscriber receives the terminal signal with
+	 * {@link ConnectableFlux#autoConnect()}, a new run with {@link ConnectableFlux#refCount()},
+	 * and otherwise waits for the next {@link ConnectableFlux#connect()}.
+	 * <p>
 	 * <img class="marble" src="doc-files/marbles/publish.svg" alt="">
 	 *
 	 * @return a new {@link ConnectableFlux}
@@ -7560,6 +7570,10 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * Backpressure will be coordinated on {@link Subscription#request} and if any
 	 * {@link Subscriber} is missing demand (requested = 0), multicast will pause
 	 * pushing/pulling.
+	 * <p>
+	 * Once the source has terminated, a new subscriber receives the terminal signal with
+	 * {@link ConnectableFlux#autoConnect()}, a new run with {@link ConnectableFlux#refCount()},
+	 * and otherwise waits for the next {@link ConnectableFlux#connect()}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/publish.svg" alt="">
 	 *
@@ -7963,7 +7977,8 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * <p>
 	 *   Completion and Error will also be replayed until {@code ttl} triggers in which case
 	 *   the next {@link Subscriber} will start over a new subscription
-	 *
+	 * <p>
+	 *   With a history of 0, the {@code ttl} is ignored and this behaves as {@link #publish()}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/replayWithHistoryAndTtl.svg" alt="">
 	 *
@@ -8002,6 +8017,8 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * <p>
 	 *   Completion and Error will also be replayed until {@code ttl} triggers in which case
 	 *   the next {@link Subscriber} will start over a new subscription
+	 * <p>
+	 *   With a history of 0, the {@code ttl} is ignored and this behaves as {@link #publish()}.
 	 * <p>
 	 * <img class="marble" src="doc-files/marbles/replayWithHistoryAndTtl.svg" alt="">
 	 *
@@ -8333,6 +8350,7 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * When all subscribers have cancelled it will cancel the source
 	 * {@link Flux}.
 	 * <p>This is an alias for {@link #publish()}.{@link ConnectableFlux#refCount()}.
+	 * <p>Once the source has terminated, the next subscriber subscribes to it again.
 	 *
 	 * @return a {@link Flux} that upon first subscribe causes the source {@link Flux}
 	 * to subscribe once, late subscribers might therefore miss items.

@@ -135,7 +135,7 @@ public class FluxCacheTest {
 	}
 
 	@Test
-	public void cacheZeroFluxTTLReconnectsAfterSourceCompletion() {
+	public void cacheZeroFluxTTLReplaysTerminalAfterSourceCompletion() {
 		VirtualTimeScheduler vts = VirtualTimeScheduler.create();
 
 		Flux<Tuple2<Long, Integer>> source = Flux.just(1, 2, 3)
@@ -152,7 +152,8 @@ public class FluxCacheTest {
 		            .expectNextMatches(t -> t.getT1() == 1000 && t.getT2() == 3)
 		            .verifyComplete();
 
-		StepVerifier.create(source).expectTimeout(Duration.ofMillis(500)).verify();
+		// the ttl does not apply to a history of 0: the terminal signal is kept
+		StepVerifier.create(source).expectComplete().verify(Duration.ofMillis(500));
 	}
 
 	@Test

@@ -69,6 +69,14 @@ final class FluxRefCountGrace<T> extends Flux<T> implements Scannable, Fuseable 
 
 		source.subscribe(inner);
 
+		if (inner.hasTerminated()) {
+			// The subscriber received a terminal signal while it subscribed, for example
+			// one that replay(0) keeps. It takes part in no connection, so it neither
+			// counts nor connects the source.
+			inner.terminateWithoutConnection();
+			return;
+		}
+
 		boolean connect = false;
 		synchronized (this) {
 			conn = connection;
@@ -158,7 +166,11 @@ final class FluxRefCountGrace<T> extends Flux<T> implements Scannable, Fuseable 
 		synchronized (this) {
 			if (!rc.terminated) {
 				rc.terminated = true;
-				connection = null;
+				// a newer connection can replace rc once its source terminated, before the
+				// subscribers of rc report the termination
+				if (connection == rc) {
+					connection = null;
+				}
 			}
 		}
 	}
@@ -243,6 +255,22 @@ final class FluxRefCountGrace<T> extends Flux<T> implements Scannable, Fuseable 
 		RefCountInner(CoreSubscriber<? super T> actual, FluxRefCountGrace<T> parent) {
 			this.actual = actual;
 			this.parent = parent;
+		}
+
+		boolean hasTerminated() {
+			return isTerminated(this.state);
+		}
+
+		// Delivers the terminal signal received before this subscriber joined a connection.
+		void terminateWithoutConnection() {
+			this.actual.onSubscribe(this);
+			Throwable e = this.error;
+			if (e != null) {
+				this.actual.onError(e);
+			}
+			else {
+				this.actual.onComplete();
+			}
 		}
 
 		void setRefConnection(RefConnection connection) {

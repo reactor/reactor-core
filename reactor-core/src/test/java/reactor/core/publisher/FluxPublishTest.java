@@ -59,6 +59,18 @@ public class FluxPublishTest extends FluxOperatorTest<String, String> {
 	}
 
 	@Test
+	void connectionIsDisposedOnceSyncFusedSourceCompletes() {
+		ConnectableFlux<Integer> p = Flux.just(1).publish();
+		AssertSubscriber<Integer> ts = AssertSubscriber.create();
+		p.subscribe(ts);
+
+		Disposable connection = p.connect();
+
+		ts.assertValues(1).assertComplete();
+		assertThat(connection.isDisposed()).as("isDisposed").isTrue();
+	}
+
+	@Test
 	public void prematureOnComplete() {
 		Sinks.Many<Flux<String>> sink = Sinks.unsafe().many().multicast().onBackpressureBuffer(Queues.SMALL_BUFFER_SIZE, false);
 
@@ -607,6 +619,132 @@ public class FluxPublishTest extends FluxOperatorTest<String, String> {
 		} else {
 			ts3.assertNoEvents();
 		}
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void autoConnectLateSubscribersReceiveCompletion(boolean replayTerminalSignal) {
+		AtomicInteger subscriptions = new AtomicInteger();
+		Flux<Integer> source = Flux.<Integer>empty()
+		                           .doOnSubscribe(s -> subscriptions.incrementAndGet());
+		Flux<Integer> shared = (replayTerminalSignal ? source.replay(0) : source.publish())
+				.autoConnect();
+
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+
+		assertThat(subscriptions).as("source subscriptions").hasValue(1);
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void autoConnectLateSubscribersReceiveError(boolean replayTerminalSignal) {
+		Flux<Integer> source = Flux.error(new IllegalStateException("boom"));
+		Flux<Integer> shared = (replayTerminalSignal ? source.replay(0) : source.publish())
+				.autoConnect();
+
+		StepVerifier.create(shared).expectErrorMessage("boom").verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectErrorMessage("boom").verify(Duration.ofSeconds(1));
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void autoConnectLateSubscriberReceivesCompletionAfterOnlySubscriberCancelled(boolean replayTerminalSignal) {
+		Flux<Integer> source = Flux.just(1, 2, 3);
+		Flux<Integer> shared = (replayTerminalSignal ? source.replay(0) : source.publish())
+				.autoConnect();
+
+		// takeUntil cancels after 3, before the source completes
+		StepVerifier.create(shared.takeUntil(i -> i > 2))
+		            .expectNext(1, 2, 3)
+		            .expectComplete()
+		            .verify(Duration.ofSeconds(1));
+
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void autoConnectSourceCompletingWithoutSubscribersCompletesLateSubscribers(boolean replayTerminalSignal) {
+		Sinks.Many<Integer> sink = Sinks.many().unicast().onBackpressureBuffer();
+		Flux<Integer> shared = (replayTerminalSignal ? sink.asFlux().replay(0) : sink.asFlux().publish())
+				.autoConnect();
+
+		sink.emitNext(1, FAIL_FAST);
+		StepVerifier.create(shared)
+		            .expectNext(1)
+		            .thenCancel()
+		            .verify(Duration.ofSeconds(1));
+
+		sink.emitComplete(FAIL_FAST);
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+	}
+
+	@Test
+	void autoConnectZeroLateSubscribersReceiveCompletion() {
+		Flux<Integer> shared = Flux.just(1).publish().autoConnect(0);
+
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+	}
+
+	@Test
+	void autoConnectThroughHiddenConnectableLateSubscribersReceiveCompletion() {
+		Flux<Integer> shared = Flux.just(1).publish().hide().autoConnect();
+
+		StepVerifier.create(shared).expectNext(1).expectComplete().verify(Duration.ofSeconds(1));
+		StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+	}
+
+	@Test
+	void autoConnectWithAssemblyTrackingLateSubscribersReceiveCompletion() {
+		Hooks.onOperatorDebug();
+		try {
+			Flux<Integer> shared = Flux.just(1).publish().autoConnect();
+
+			StepVerifier.create(shared).expectNext(1).expectComplete().verify(Duration.ofSeconds(1));
+			StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		}
+		finally {
+			Hooks.resetOnOperatorDebug();
+		}
+	}
+
+	@Test
+	void autoConnectWithLiftHookLateSubscribersReceiveCompletion() {
+		Hooks.onEachOperator("autoConnectWithLiftHook", Operators.lift((scannable, subscriber) -> subscriber));
+		try {
+			Flux<Integer> shared = Flux.just(1).publish().autoConnect();
+
+			StepVerifier.create(shared).expectNext(1).expectComplete().verify(Duration.ofSeconds(1));
+			StepVerifier.create(shared).expectComplete().verify(Duration.ofSeconds(1));
+		}
+		finally {
+			Hooks.resetOnEachOperator("autoConnectWithLiftHook");
+		}
+	}
+
+	@Test
+	void manualConnectLateSubscriberWaitsForNextConnect() {
+		AtomicInteger subscriptions = new AtomicInteger();
+		ConnectableFlux<Integer> p = Flux.just(1)
+		                                 .doOnSubscribe(s -> subscriptions.incrementAndGet())
+		                                 .publish();
+
+		AssertSubscriber<Integer> ts1 = AssertSubscriber.create();
+		p.subscribe(ts1);
+		p.connect();
+		ts1.assertValues(1).assertComplete();
+
+		AssertSubscriber<Integer> ts2 = AssertSubscriber.create();
+		p.subscribe(ts2);
+		ts2.assertNoEvents();
+
+		p.connect();
+		ts2.assertValues(1).assertComplete();
+		assertThat(subscriptions).as("source subscriptions").hasValue(2);
 	}
 
 	@ParameterizedTestWithName

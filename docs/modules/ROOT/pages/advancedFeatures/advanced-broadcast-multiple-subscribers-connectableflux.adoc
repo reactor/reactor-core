@@ -12,20 +12,25 @@ API that return a `ConnectableFlux`: `publish` and `replay`.
 terms of backpressure, by forwarding these requests to the source. Most notably, if any
 subscriber has a pending demand of `0`, publish pauses its requesting to the source.
 * `replay` buffers data seen through the first subscription, up to configurable limits
-(in time and buffer size). It replays the data to subsequent subscribers.
+(in time and buffer size). It replays the data to subsequent subscribers, followed by the
+completion or error of the source once it has terminated.
 
 A `ConnectableFlux` offers additional methods to manage subscriptions downstream
 versus subscriptions to the original source. These additional methods include the
 following:
 
 * `connect()` can be called manually once you reach enough subscriptions to the `Flux`. That
-triggers the subscription to the upstream source.
+triggers the subscription to the upstream source. With `publish`, calling `connect()` again
+after the source terminated subscribes to it anew, and subscribers that arrive in between
+wait for that call.
 * `autoConnect(n)` can do the same job automatically once `n` subscriptions have been
-made.
+made. It never connects again, so with `publish`, subscribers that arrive after the source
+terminated receive its completion or error right away.
 * `refCount(n)` not only automatically tracks incoming subscriptions but also detects
 when these subscriptions are cancelled. If not enough subscribers are tracked, the source
 is "`disconnected`", causing a new subscription to the source later if additional
-subscribers appear.
+subscribers appear. The same happens once the source has terminated, unless `replay` still
+holds its data and terminal signal for the new subscribers.
 * `refCount(int, Duration)` adds a "`grace period.`" Once the number of tracked subscribers
 becomes too low, it waits for the `Duration` before disconnecting the source, potentially
 allowing for enough new subscribers to come in and cross the connection threshold again.
@@ -95,3 +100,33 @@ subscribed to source
 3
 ----
 
+[[connectableflux-late-subscribers]]
+== Subscribers That Come and Go at Any Time
+
+Most applications attach the subscribers of a `ConnectableFlux` before or while its source
+emits, and the rules above cover them. If subscribers attach independently of each other,
+for example one per incoming request, two edge cases can surprise you.
+
+A subscriber can arrive at the exact moment the source terminates, typically from another
+thread. With `autoConnect` or `replay`, it receives either the last elements and the
+terminal signal, or only the terminal signal. With `publish` and a manual `connect()`, it
+receives either the last elements and the terminal signal, or it waits for the next
+`connect()`. With `refCount` and `share()`, it receives either a new run of the
+source, or only the terminal signal of the run that ends. In the second case, the source
+can still be subscribed once more, and nobody receives that run. `refCount` cannot tell
+which run such a subscriber joined, because `publish` attaches it before `refCount` counts it.
+
+When all subscribers of a connected `publish` have cancelled, it keeps up to `prefetch`
+elements for the next subscriber and stops requesting more. This applies with `connect()`,
+`autoConnect`, and during the grace period of `refCount(n, Duration)`. Elements emitted
+before the first subscriber attached are dropped.
+
+If these cases matter to your application:
+
+* When every subscriber needs the data of a completed run, use `replay` or `cache()`.
+* When a subscriber needs at least one element, handle an empty completion, for example
+with `switchIfEmpty` or `repeat`.
+* When the source has side effects that must not repeat, do not rely on `refCount` while
+subscribers arrive concurrently. Use `cache()`, or call `connect()` yourself.
+* When subscribers must only see the elements emitted after they subscribed, share a
+`Sinks.many().multicast().directBestEffort()` sink instead of using `publish`.

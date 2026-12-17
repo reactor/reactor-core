@@ -77,6 +77,20 @@ class ContextPropagationTest {
 		globalRegistry.registerThreadLocalAccessor(KEY2, REF2);
 	}
 
+	@Test
+	void autoConnectLateSubscribersReceiveCompletion() {
+		Hooks.enableAutomaticContextPropagation();
+		try {
+			Flux<Integer> shared = Flux.just(1).publish().autoConnect();
+
+			assertThat(shared.collectList().block(Duration.ofSeconds(1))).containsExactly(1);
+			assertThat(shared.collectList().block(Duration.ofSeconds(1))).isEmpty();
+		}
+		finally {
+			Hooks.disableAutomaticContextPropagation();
+		}
+	}
+
 	//the cleanup of "thread locals" could be especially important if one starts relying on
 	//the global registry in tests: it would ensure no TL pollution.
 	@AfterEach

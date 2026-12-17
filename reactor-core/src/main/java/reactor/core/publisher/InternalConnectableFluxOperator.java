@@ -5,9 +5,12 @@
 
 package reactor.core.publisher;
 
+import java.util.function.Consumer;
+
 import org.jspecify.annotations.Nullable;
 import reactor.core.CorePublisher;
 import reactor.core.CoreSubscriber;
+import reactor.core.Disposable;
 import reactor.core.Scannable;
 
 abstract class InternalConnectableFluxOperator<I, O> extends ConnectableFlux<O> implements Scannable,
@@ -32,6 +35,11 @@ abstract class InternalConnectableFluxOperator<I, O> extends ConnectableFlux<O> 
 		else {
 			this.optimizableOperator = null;
 		}
+	}
+
+	@Override
+	final void connectPermanently(Consumer<? super Disposable> cancelSupport) {
+		source.connectPermanently(cancelSupport);
 	}
 
 	@Override

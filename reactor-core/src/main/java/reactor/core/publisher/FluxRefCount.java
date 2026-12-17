@@ -61,10 +61,18 @@ final class FluxRefCount<T> extends Flux<T> implements Scannable, Fuseable {
 		// Subscriber to request.
 		source.subscribe(inner);
 
+		if (inner.hasTerminated()) {
+			// The subscriber received a terminal signal while it subscribed, for example
+			// one that replay(0) keeps. It takes part in no connection, so it neither
+			// counts nor connects the source.
+			inner.terminateWithoutConnection();
+			return;
+		}
+
 		boolean connect = false;
 		synchronized (this) {
 			conn = connection;
-			if (conn == null || conn.terminated) {
+			if (conn == null || conn.isTerminated()) {
 				conn = new RefCountMonitor<>(this);
 				connection = conn;
 			}
@@ -137,7 +145,11 @@ final class FluxRefCount<T> extends Flux<T> implements Scannable, Fuseable {
 		synchronized (this) {
 			if (!rc.terminated) {
 				rc.terminated = true;
-				connection = null;
+				// a newer connection can replace rc once its source terminated, before the
+				// subscribers of rc report the termination
+				if (connection == rc) {
+					connection = null;
+				}
 			}
 		}
 	}
@@ -174,6 +186,13 @@ final class FluxRefCount<T> extends Flux<T> implements Scannable, Fuseable {
 		@Override
 		public void accept(Disposable r) {
 			OperatorDisposables.replace(DISCONNECT, this, r);
+		}
+
+		// The source can terminate before any subscriber reports it. A subscriber that
+		// joins in between must start a new connection instead of joining this one.
+		boolean isTerminated() {
+			Disposable d = disconnect;
+			return terminated || (d != null && d.isDisposed());
 		}
 
 		void innerCancelled() {
@@ -227,6 +246,22 @@ final class FluxRefCount<T> extends Flux<T> implements Scannable, Fuseable {
 		public void onSubscribe(Subscription s) {
 			if (Operators.validate(this.s, s)) {
 				this.s = s;
+			}
+		}
+
+		boolean hasTerminated() {
+			return isTerminated(this.state);
+		}
+
+		// Delivers the terminal signal received before this subscriber joined a connection.
+		void terminateWithoutConnection() {
+			this.actual.onSubscribe(this);
+			Throwable e = this.error;
+			if (e != null) {
+				this.actual.onError(e);
+			}
+			else {
+				this.actual.onComplete();
 			}
 		}
 

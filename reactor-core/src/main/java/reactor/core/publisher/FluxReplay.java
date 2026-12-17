@@ -1182,7 +1182,10 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 
 			c.buffer.replay(inner);
 
-			if (expired) {
+			// Once expired, the new connection subscribes to the source itself. Marking it
+			// connected keeps a following connect() (from refCount, for example) from
+			// subscribing it a second time.
+			if (expired && c.tryConnect()) {
 				return c;
 			}
 
