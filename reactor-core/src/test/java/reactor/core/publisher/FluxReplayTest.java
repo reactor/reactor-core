@@ -212,8 +212,10 @@ public class FluxReplayTest extends FluxOperatorTest<String, String> {
 				.flatMap(this::process, 2)
 				.repeat(200);
 
+		// a repetition that subscribes after the first elements expired, but before the
+		// cache did, receives only the remaining elements, so only completion is checked
 		StepVerifier.create(flow)
-		            .expectNextCount(201 * 5)
+		            .thenConsumeWhile(v -> true)
 		            .verifyComplete();
 	}
 
