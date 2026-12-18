@@ -1,14 +1,14 @@
 [versions]
 # Baselines, should be updated on every release
-baseline-core-api = "3.9.0"
-baselinePerfCore = "3.9.0"
+baseline-core-api = "3.9.1"
+baselinePerfCore = "3.9.1"
 baselinePerfExtra = "3.7.0"
 
 # Other shared versions
 #note that some micrometer artifacts like context-propagation has a different version directly set in libraries below
-micrometer = "1.18.0"
+micrometer = "1.18.1"
 micrometerDocsGenerator = "1.0.4"
-micrometerTracingTest="1.8.0"
+micrometerTracingTest="1.8.1"
 contextPropagation="1.2.0"
 reactiveStreams = "1.0.4"
 antora = "1.0.0"
