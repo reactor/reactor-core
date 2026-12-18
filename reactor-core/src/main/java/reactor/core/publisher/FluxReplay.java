@@ -95,6 +95,10 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 
 		void replay(ReplaySubscription<T> rs);
 
+		// called when rs negotiates ASYNC fusion, before its subscriber can poll
+		default void onFusion(ReplaySubscription<T> rs) {
+		}
+
 		boolean isDone();
 
 		@Nullable T poll(ReplaySubscription<T> rs);
@@ -182,20 +186,7 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 				@SuppressWarnings("unchecked") TimedNode<T> node =
 						(TimedNode<T>) rs.node();
 				if (node == null) {
-					node = head;
-					if (done == NOT_DONE) {
-						// skip old entries
-						long limit = scheduler.now(TimeUnit.NANOSECONDS) - maxAge;
-						TimedNode<T> next = node;
-						while (next != null) {
-							long ts = next.time;
-							if (ts > limit) {
-								break;
-							}
-							node = next;
-							next = node.get();
-						}
-					}
+					node = latestHead(rs);
 				}
 
 				long r = rs.requested();
@@ -332,34 +323,32 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 
 		@SuppressWarnings("unchecked")
 		TimedNode<T> latestHead(ReplaySubscription<T> rs) {
-			long now = scheduler.now(TimeUnit.NANOSECONDS) - maxAge;
-
 			TimedNode<T> h = (TimedNode<T>) rs.node();
-			if (h == null) {
-				h = head;
+			if (h != null) {
+				// once positioned, a subscriber receives every element after its position,
+				// however old: maxAge only limits what a new subscriber is replayed
+				return h;
 			}
+			long limit = scheduler.now(TimeUnit.NANOSECONDS) - maxAge;
+			h = head;
 			TimedNode<T> n;
-			while ((n = h.get()) != null) {
-				if (n.time > now) {
-					break;
-				}
+			while ((n = h.get()) != null && n.time <= limit) {
 				h = n;
 			}
 			return h;
 		}
 
 		@Override
+		public void onFusion(ReplaySubscription<T> rs) {
+			// a fused subscriber polls on its own schedule, possibly after its first elements
+			// expired, so it is positioned now, at subscription, as replayNormal does
+			rs.node(latestHead(rs));
+		}
+
+		@Override
 		public @Nullable T poll(ReplaySubscription<T> rs) {
 			TimedNode<T> node = latestHead(rs);
-			TimedNode<T> next;
-			long now = scheduler.now(TimeUnit.NANOSECONDS) - maxAge;
-			while ((next = node.get()) != null) {
-				if (next.time > now) {
-					node = next;
-					break;
-				}
-				node = next;
-			}
+			TimedNode<T> next = node.get();
 			if (next == null) {
 				if (node.index != -1 && (node.index + 1) % indexUpdateLimit == 0) {
 					rs.requestMore(node.index + 1);
@@ -371,7 +360,7 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 				rs.requestMore(next.index + 1);
 			}
 
-			return node.value;
+			return next.value;
 		}
 
 		@Override
@@ -1763,6 +1752,7 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 		public int requestFusion(int requestedMode) {
 			if ((requestedMode & ASYNC) != 0) {
 				fusionMode = ASYNC;
+				parent.buffer.onFusion(this);
 				return ASYNC;
 			}
 			return NONE;

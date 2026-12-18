@@ -6,6 +6,7 @@
 package reactor.core.publisher;
 
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.assertj.core.api.Assertions;
 import org.assertj.core.api.InstanceOfAssertFactories;
@@ -39,6 +40,82 @@ public class SinkManyReplayProcessorTest {
 	@AfterEach
 	public void teardownVirtualTime() {
 		VirtualTimeScheduler.reset();
+	}
+
+	@Test
+	public void timeoutDoesNotReplayExpiredElementsAfterCompletion() {
+		VirtualTimeScheduler vts = VirtualTimeScheduler.get();
+		Sinks.Many<String> sink = Sinks.many().replay().limit(Duration.ofSeconds(1));
+
+		sink.tryEmitNext("expiredBeforeCompletion").orThrow();
+		vts.advanceTimeBy(Duration.ofMillis(1500));
+		sink.tryEmitNext("expiredAfterCompletion").orThrow();
+		vts.advanceTimeBy(Duration.ofMillis(500));
+		sink.tryEmitNext("fresh").orThrow();
+		sink.tryEmitComplete().orThrow();
+		vts.advanceTimeBy(Duration.ofMillis(700));
+
+		AssertSubscriber<String> normal = AssertSubscriber.create();
+		sink.asFlux().subscribe(normal);
+		normal.assertValues("fresh").assertComplete();
+
+		AssertSubscriber<String> fused = AssertSubscriber.create();
+		fused.requestedFusionMode(Fuseable.ASYNC);
+		sink.asFlux().subscribe(fused);
+		fused.assertFusionMode(Fuseable.ASYNC).assertValues("fresh").assertComplete();
+	}
+
+	@Test
+	public void timeoutZeroDeliversLiveElementsToFusedSubscriber() {
+		Sinks.Many<Integer> sink = Sinks.many().replay().limit(Duration.ZERO);
+		for (int i = 0; i < 5; i++) {
+			sink.tryEmitNext(i).orThrow();
+		}
+
+		AssertSubscriber<Integer> ts = AssertSubscriber.create();
+		sink.asFlux().publish().autoConnect().subscribe(ts);
+		for (int i = 5; i < 10; i++) {
+			sink.tryEmitNext(i).orThrow();
+		}
+
+		ts.assertValues(5, 6, 7, 8, 9);
+	}
+
+	@Test
+	public void timeoutDeliversElementsThatExpireWhileFusedSubscriberWaits() {
+		VirtualTimeScheduler vts = VirtualTimeScheduler.get();
+		Sinks.Many<String> sink = Sinks.many().replay().limit(Duration.ofSeconds(1));
+		sink.tryEmitNext("expired").orThrow();
+		vts.advanceTimeBy(Duration.ofSeconds(2));
+
+		AtomicReference<Fuseable.QueueSubscription<String>> qs = new AtomicReference<>();
+		sink.asFlux().subscribe(new CoreSubscriber<String>() {
+			@Override
+			@SuppressWarnings("unchecked")
+			public void onSubscribe(Subscription s) {
+				Fuseable.QueueSubscription<String> q = (Fuseable.QueueSubscription<String>) s;
+				assertThat(q.requestFusion(Fuseable.ASYNC)).isEqualTo(Fuseable.ASYNC);
+				qs.set(q);
+			}
+
+			@Override
+			public void onNext(String t) {
+			}
+
+			@Override
+			public void onError(Throwable t) {
+			}
+
+			@Override
+			public void onComplete() {
+			}
+		});
+
+		sink.tryEmitNext("slow").orThrow();
+		vts.advanceTimeBy(Duration.ofSeconds(2));
+
+		assertThat(qs.get().poll()).isEqualTo("slow");
+		assertThat(qs.get().poll()).isNull();
 	}
 
 	@Test

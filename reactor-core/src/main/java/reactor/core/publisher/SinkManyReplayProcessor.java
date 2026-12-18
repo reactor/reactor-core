@@ -533,6 +533,7 @@ final class SinkManyReplayProcessor<T> extends Flux<T> implements InternalManySi
 		public int requestFusion(int requestedMode) {
 			if ((requestedMode & ASYNC) != 0) {
 				fusionMode = ASYNC;
+				buffer.onFusion(this);
 				return ASYNC;
 			}
 			return NONE;

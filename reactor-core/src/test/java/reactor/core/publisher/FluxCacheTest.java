@@ -9,8 +9,10 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import reactor.core.Fuseable;
 import reactor.test.StepVerifier;
 import reactor.test.scheduler.VirtualTimeScheduler;
+import reactor.test.subscriber.AssertSubscriber;
 import reactor.util.function.Tuple2;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -112,6 +114,32 @@ public class FluxCacheTest {
 		StepVerifier.create(source)
 		            .expectNext(2)
 		            .verifyComplete();
+	}
+
+	@Test
+	void cacheFluxTTLDoesNotReplayExpiredElementsAfterCompletion() {
+		VirtualTimeScheduler vts = VirtualTimeScheduler.create();
+		AtomicInteger subscriptions = new AtomicInteger();
+
+		Flux<Integer> source = Flux.just(1)
+		                           .concatWith(Mono.delay(Duration.ofMillis(800), vts).thenReturn(2))
+		                           .concatWith(Mono.delay(Duration.ofMillis(100), vts).then(Mono.empty()))
+		                           .doOnSubscribe(s -> subscriptions.incrementAndGet())
+		                           .cache(Duration.ofSeconds(1), vts);
+
+		source.subscribe();
+		vts.advanceTimeBy(Duration.ofMillis(1500));
+
+		AssertSubscriber<Integer> normal = AssertSubscriber.create();
+		source.subscribe(normal);
+		normal.assertValues(2).assertComplete();
+
+		AssertSubscriber<Integer> fused = AssertSubscriber.create();
+		fused.requestedFusionMode(Fuseable.ASYNC);
+		source.subscribe(fused);
+		fused.assertFusionMode(Fuseable.ASYNC).assertValues(2).assertComplete();
+
+		assertThat(subscriptions).hasValue(1);
 	}
 
 	@Test
