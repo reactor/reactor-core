@@ -264,8 +264,7 @@ public abstract class FluxSwitchMapStressTest {
 		}
 	}
 
-	// Ignore, flaky test (https://github.com/reactor/reactor-core/issues/3633)
-	//@JCStressTest
+	@JCStressTest
 	@Outcome(id = {"200, 0, 0", "200, 0, 1"}, expect = ACCEPTABLE, desc = "Should " +
 			"produced exactly what was requested")
 	@State
