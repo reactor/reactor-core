@@ -25,6 +25,7 @@ import reactor.core.CorePublisher;
 import reactor.core.Exceptions;
 import reactor.core.Scannable;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.concurrent.Queues;
 import reactor.util.context.Context;
 
 /**
@@ -41,13 +42,13 @@ final class BlockingIterable<T> implements Iterable<T>, Scannable {
 
 	final int batchSize;
 
-	final Supplier<Queue<T>> queueSupplier;
+	final @Nullable Supplier<Queue<T>> queueSupplier;
 
 	final Supplier<Context> contextSupplier;
 
 	BlockingIterable(CorePublisher<? extends T> source,
 			int batchSize,
-			Supplier<Queue<T>> queueSupplier,
+			@Nullable Supplier<Queue<T>> queueSupplier,
 			Supplier<Context> contextSupplier) {
 		this.contextSupplier = contextSupplier;
 		if (batchSize <= 0) {
@@ -55,7 +56,7 @@ final class BlockingIterable<T> implements Iterable<T>, Scannable {
 		}
 		this.source = Objects.requireNonNull(source, "source");
 		this.batchSize = batchSize;
-		this.queueSupplier = Objects.requireNonNull(queueSupplier, "queueSupplier");
+		this.queueSupplier = queueSupplier;
 	}
 
 	@Override
@@ -96,10 +97,17 @@ final class BlockingIterable<T> implements Iterable<T>, Scannable {
 	}
 
 	SubscriberIterator<T> createIterator() {
+		if (queueSupplier == null) {
+			Queue<T> queue = Hooks.tryCreateUnwrappedQueue(batchSize);
+			if (queue != null) {
+				return new SubscriberIterator<>(queue, contextSupplier.get(), batchSize, true);
+			}
+		}
+
 		Queue<T> q;
 
 		try {
-			q = Objects.requireNonNull(queueSupplier.get(),
+			q = Objects.requireNonNull(queueSupplier == null ? Queues.<T>get(batchSize).get() : queueSupplier.get(),
 					"The queueSupplier returned a null queue");
 		}
 		catch (Throwable e) {
@@ -139,7 +147,14 @@ final class BlockingIterable<T> implements Iterable<T>, Scannable {
 
 		@Nullable Throwable error;
 
-		 SubscriberIterator(Queue<T> queue, Context context, int batchSize) {
+		final boolean unwrappedQueue;
+
+		SubscriberIterator(Queue<T> queue, Context context, int batchSize) {
+			this(queue, context, batchSize, false);
+		}
+
+		SubscriberIterator(Queue<T> queue, Context context, int batchSize, boolean unwrappedQueue) {
+			this.unwrappedQueue = unwrappedQueue;
 			this.queue = queue;
 			this.batchSize = batchSize;
 			this.limit = Operators.unboundedOrLimit(batchSize);
@@ -228,16 +243,25 @@ final class BlockingIterable<T> implements Iterable<T>, Scannable {
 
 		@Override
 		public void onNext(T t) {
-			if (!queue.offer(t)) {
-				Operators.terminate(S, this);
+			if (!offer(t)) {
+				overflow(t);
+			}
+		}
 
-				onError(Operators.onOperatorError(null,
-						Exceptions.failWithOverflow(Exceptions.BACKPRESSURE_ERROR_QUEUE_FULL),
-						t, currentContext()));
+		boolean offer(T t) {
+			if (!queue.offer(t)) {
+				return false;
 			}
-			else {
-				signalConsumer();
-			}
+			signalConsumer();
+			return true;
+		}
+
+		void overflow(T t) {
+			Operators.terminate(S, this);
+
+			onError(Operators.onOperatorError(null,
+					Exceptions.failWithOverflow(Exceptions.BACKPRESSURE_ERROR_QUEUE_FULL),
+					t, currentContext()));
 		}
 
 		@Override
