@@ -10,7 +10,6 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.reactivestreams.Subscription;
 import reactor.core.Disposable;
@@ -18,13 +17,14 @@ import reactor.core.Disposables;
 import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.ParameterizedTestWithName;
 import reactor.test.StepVerifier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class MonoSubscribeOnCallableTest {
 
-	@ParameterizedTest
+	@ParameterizedTestWithName
 	@ValueSource(booleans = {true, false})
 	void cancelInOnNextDoesNotDisposeLateTask(boolean initialRequest) {
 		AtomicReference<Disposable> lastTask = new AtomicReference<>();
