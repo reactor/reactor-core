@@ -1135,12 +1135,14 @@ class FluxCreateTest {
 		String hookKey = "FluxCreateTest." + scenario;
 		StringWriter diagnostics = new StringWriter();
 		PrintWriter out = new PrintWriter(diagnostics);
+		// Keep publishOn independent of shared parallel workers blocked by other tests.
+		Scheduler scheduler = Schedulers.newSingle("fluxCreateOnRequest");
 		Schedulers.onHandleError(hookKey, (thread, error) -> {
 			out.println("Scheduler error on " + thread.getName());
 			error.printStackTrace(out);
 		});
 		try {
-			StepVerifier.create(created.take(count, false).publishOn(Schedulers.parallel(), 1000),
+			StepVerifier.create(created.take(count, false).publishOn(scheduler, 1000),
 					StepVerifierOptions.create().scenarioName(scenario))
 			            .expectNextCount(count)
 			            .expectComplete()
@@ -1158,6 +1160,7 @@ class FluxCreateTest {
 		}
 		finally {
 			Schedulers.resetOnHandleError(hookKey);
+			scheduler.dispose();
 			queue.close();
 		}
 	}
