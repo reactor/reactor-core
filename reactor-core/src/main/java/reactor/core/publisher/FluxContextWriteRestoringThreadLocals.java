@@ -51,6 +51,8 @@ final class FluxContextWriteRestoringThreadLocals<T> extends FluxOperator<T, T> 
 
 		final Context context;
 
+		final BlockingIterable.@Nullable SubscriberIterator<? super T> iterator;
+
 		@SuppressWarnings("NotNullFieldNotInitialized") // s initialized in onSubscribe
 		Subscription s;
 
@@ -58,6 +60,9 @@ final class FluxContextWriteRestoringThreadLocals<T> extends FluxOperator<T, T> 
 		ContextWriteRestoringThreadLocalsSubscriber(CoreSubscriber<? super T> actual, Context context) {
 			this.actual = actual;
 			this.context = context;
+			this.iterator = actual instanceof BlockingIterable.SubscriberIterator &&
+					((BlockingIterable.SubscriberIterator<?>) actual).unwrappedQueue ?
+					(BlockingIterable.SubscriberIterator<? super T>) actual : null;
 			if (actual instanceof ConditionalSubscriber) {
 				this.actualConditional = (ConditionalSubscriber<? super T>) actual;
 			}
@@ -99,6 +104,20 @@ final class FluxContextWriteRestoringThreadLocals<T> extends FluxOperator<T, T> 
 		@SuppressWarnings("try")
 		@Override
 		public void onNext(T t) {
+			if (iterator != null) {
+				// Only overflow can invoke user hooks when offering to a built-in queue.
+				if (!iterator.offer(t)) {
+					try (ContextSnapshot.Scope ignored =
+							ContextPropagation.setThreadLocals(actual.currentContext())) {
+						iterator.overflow(t);
+					}
+				}
+				return;
+			}
+			if (actual instanceof BlockingLastSubscriber) {
+				actual.onNext(t);
+				return;
+			}
 			// We probably ended up here from a request, which set thread locals to
 			// current context, but we need to clean up and restore thread locals for
 			// the actual subscriber downstream, as it can expect TLs to match the
@@ -112,13 +131,13 @@ final class FluxContextWriteRestoringThreadLocals<T> extends FluxOperator<T, T> 
 		@SuppressWarnings("try")
 		@Override
 		public boolean tryOnNext(T t) {
+			if (actualConditional == null) {
+				onNext(t);
+				return true;
+			}
 			try (ContextSnapshot.Scope ignored =
 					     ContextPropagation.setThreadLocals(actual.currentContext())) {
-				if (actualConditional != null) {
-					return actualConditional.tryOnNext(t);
-				}
-				actual.onNext(t);
-				return true;
+				return actualConditional.tryOnNext(t);
 			}
 		}
 

@@ -20,6 +20,7 @@ import reactor.core.publisher.FluxOnAssembly.MethodReturnSnapshot;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.Logger;
 import reactor.util.Loggers;
+import reactor.util.concurrent.Queues;
 import reactor.util.context.Context;
 import reactor.util.context.ContextView;
 
@@ -608,6 +609,13 @@ public abstract class Hooks {
 	private static final LinkedHashMap<String, Function<? super Publisher<Object>, ? extends Publisher<Object>>> onEachOperatorHooks;
 	private static final LinkedHashMap<String, Function<? super Publisher<Object>, ? extends Publisher<Object>>> onLastOperatorHooks;
 	private static final LinkedHashMap<String, BiFunction<? super Throwable, @Nullable Object, ? extends Throwable>> onOperatorErrorHooks;
+
+	// Keep wrapper registration from changing between the check and Queues.get().get().
+	static <T> @Nullable Queue<T> tryCreateUnwrappedQueue(int batchSize) {
+		synchronized (QUEUE_WRAPPERS) {
+			return QUEUE_WRAPPERS.isEmpty() ? Queues.<T>get(batchSize).get() : null;
+		}
+	}
 
 	private static final LinkedHashMap<String, Function<Queue<?>, Queue<?>>> QUEUE_WRAPPERS = new LinkedHashMap<>(1);
 
