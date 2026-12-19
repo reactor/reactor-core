@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.jspecify.annotations.Nullable;
 import reactor.core.CoreSubscriber;
 import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.Fuseable;
 import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
@@ -88,6 +89,10 @@ final class FluxSubscribeOnCallable<T> extends Flux<T> implements Fuseable, Scan
 		static final int HAS_VALUE = 2;
 		static final int COMPLETE  = 3;
 
+		static final Disposable SYNC_CANCELLED = Disposables.disposed();
+
+		volatile @Nullable Thread emittingThread;
+
 		volatile @Nullable Disposable mainFuture;
 
 		@SuppressWarnings("rawtypes")
@@ -131,21 +136,21 @@ final class FluxSubscribeOnCallable<T> extends Flux<T> implements Fuseable, Scan
 
 		@Override
 		public void cancel() {
-			state = HAS_CANCELLED;
-			fusionState = COMPLETE;
-			Disposable a = mainFuture;
-			if (a != OperatorDisposables.DISPOSED) {
-				a = MAIN_FUTURE.getAndSet(this, OperatorDisposables.DISPOSED);
-				if (a != null && a != OperatorDisposables.DISPOSED) {
-					a.dispose();
-				}
+			if (STATE.getAndSet(this, HAS_CANCELLED) == HAS_CANCELLED) {
+				return;
 			}
-			a = requestFuture;
-			if (a != OperatorDisposables.DISPOSED) {
-				a = REQUEST_FUTURE.getAndSet(this, OperatorDisposables.DISPOSED);
-				if (a != null && a != OperatorDisposables.DISPOSED) {
-					a.dispose();
-				}
+			fusionState = COMPLETE;
+			// A late handle would be disposed by the scheduling thread, interrupting
+			// the worker that cancelled from onNext and is still running downstream.
+			Disposable cancelled = emittingThread == Thread.currentThread() ?
+					SYNC_CANCELLED : OperatorDisposables.DISPOSED;
+			Disposable a = MAIN_FUTURE.getAndSet(this, cancelled);
+			if (a != null) {
+				a.dispose();
+			}
+			a = REQUEST_FUTURE.getAndSet(this, cancelled);
+			if (a != null) {
+				a.dispose();
 			}
 		}
 
@@ -184,28 +189,14 @@ final class FluxSubscribeOnCallable<T> extends Flux<T> implements Fuseable, Scan
 		}
 
 		void setMainFuture(Disposable c) {
-			for (; ; ) {
-				Disposable a = mainFuture;
-				if (a == OperatorDisposables.DISPOSED) {
-					c.dispose();
-					return;
-				}
-				if (MAIN_FUTURE.compareAndSet(this, a, c)) {
-					return;
-				}
+			if (!MAIN_FUTURE.compareAndSet(this, null, c) && mainFuture != SYNC_CANCELLED) {
+				c.dispose();
 			}
 		}
 
 		void setRequestFuture(Disposable c) {
-			for (; ; ) {
-				Disposable a = requestFuture;
-				if (a == OperatorDisposables.DISPOSED) {
-					c.dispose();
-					return;
-				}
-				if (REQUEST_FUTURE.compareAndSet(this, a, c)) {
-					return;
-				}
+			if (!REQUEST_FUTURE.compareAndSet(this, null, c) && requestFuture != SYNC_CANCELLED) {
+				c.dispose();
 			}
 		}
 
@@ -238,10 +229,7 @@ final class FluxSubscribeOnCallable<T> extends Flux<T> implements Fuseable, Scan
 						this.value = v;
 						this.fusionState = HAS_VALUE;
 					}
-					actual.onNext(v);
-					if (state != HAS_CANCELLED) {
-						actual.onComplete();
-					}
+					emit(v);
 					return;
 				}
 				this.value = v;
@@ -285,8 +273,18 @@ final class FluxSubscribeOnCallable<T> extends Flux<T> implements Fuseable, Scan
 			}
 			T v = value;
 			clear();
+			emit(v);
+		}
+
+		void emit(@Nullable T v) {
 			if (v != null) {
-				actual.onNext(v);
+				emittingThread = Thread.currentThread();
+				try {
+					actual.onNext(v);
+				}
+				finally {
+					emittingThread = null;
+				}
 			}
 			if (state != HAS_CANCELLED) {
 				actual.onComplete();
