@@ -418,8 +418,9 @@ final class FluxFlatMap<T, R> extends InternalFluxOperator<T, R> {
 				if (add(inner)) {
 					p = Operators.toFluxOrMono(p);
 					p.subscribe(inner);
-				} else {
-					Operators.onDiscard(t, actual.currentContext());
+				}
+				else {
+					Operators.onDiscardInner(t, actual.currentContext());
 				}
 			}
 

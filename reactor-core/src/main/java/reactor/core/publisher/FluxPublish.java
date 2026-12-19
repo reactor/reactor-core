@@ -588,6 +588,9 @@ final class FluxPublish<T> extends ConnectableFlux<T> implements Scannable {
 							break;
 						}
 
+						if (a.length > 1) {
+							Operators.markInnerShared(v);
+						}
 						for (PubSubInner<T> inner : a) {
 							inner.actual.onNext(v);
 							if(Operators.producedCancellable(PubSubInner.REQUESTED,

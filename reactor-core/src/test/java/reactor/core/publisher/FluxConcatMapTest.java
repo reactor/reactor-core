@@ -9,17 +9,23 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscription;
 
 import reactor.core.CoreSubscriber;
+import reactor.core.Disposable;
 import reactor.core.Exceptions;
 import reactor.core.Scannable;
+import reactor.core.publisher.FluxConcatMap.ErrorMode;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import reactor.test.subscriber.AssertSubscriber;
 import reactor.util.concurrent.Queues;
 import reactor.util.context.Context;
@@ -433,6 +439,129 @@ public class  FluxConcatMapTest extends AbstractFluxConcatMapTest {
 				.expectErrorMessage("boom: value2")
 				.verifyThenAssertThat()
 				.hasNotDiscardedElements();
+	}
+
+	@Test
+	void cancellationDuringMapperFailureDiscardsRemainingQueue() {
+		for (ErrorMode mode : ErrorMode.values()) {
+			assertDiscardOnFailure(mode, false);
+		}
+	}
+
+	@Test
+	void cancellationDuringCallableFailureDiscardsRemainingQueue() {
+		for (ErrorMode mode : ErrorMode.values()) {
+			assertDiscardOnFailure(mode, true);
+		}
+	}
+
+	private void assertDiscardOnFailure(ErrorMode mode, boolean callable) {
+		TestPublisher<Integer> source = TestPublisher.create();
+		TestPublisher<Integer> first = TestPublisher.create();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+		List<Integer> discarded = new ArrayList<>();
+		List<Throwable> dropped = new ArrayList<>();
+		IllegalStateException failure = new IllegalStateException("boom");
+		Function<Integer, Publisher<Integer>> mapper = i -> {
+			if (i == 1) {
+				return first.flux();
+			}
+			if (callable) {
+				return Mono.fromCallable(() -> {
+					subscription.get().cancel();
+					throw failure;
+				});
+			}
+			subscription.get().cancel();
+			throw failure;
+		};
+
+		Flux<Integer> result = mode == ErrorMode.IMMEDIATE ? source.flux().concatMap(mapper, 4) :
+				source.flux().concatMapDelayError(mapper, mode == ErrorMode.END, 4);
+		result.doOnSubscribe(subscription::set)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .contextWrite(Context.of(Hooks.KEY_ON_ERROR_DROPPED, (Consumer<Throwable>) dropped::add))
+		      .subscribe();
+
+		source.next(1, 2, 3);
+		first.complete();
+
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(2, 3);
+		assertThat(dropped).containsExactly(failure);
+	}
+
+	@Test
+	void cancellationDuringSuccessfulMappingDiscardsUnsubscribedGroup() {
+		assertGroupDiscardedAfterMapping(0, false);
+		assertGroupDiscardedAfterMapping(4, false);
+		assertGroupDiscardedAfterMapping(4, true);
+	}
+
+	private void assertGroupDiscardedAfterMapping(int prefetch, boolean delayError) {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+		List<Integer> discarded = new ArrayList<>();
+		Flux<GroupedFlux<Integer, Integer>> groups = source.flux().groupBy(i -> i).hide();
+		Function<GroupedFlux<Integer, Integer>, Flux<Integer>> mapper = group -> {
+			subscription.get().cancel();
+			return group;
+		};
+
+		Flux<Integer> result = delayError ? groups.concatMapDelayError(mapper, false, prefetch) :
+				groups.concatMap(mapper, prefetch);
+		result.doOnSubscribe(subscription::set)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe();
+
+		source.next(1);
+
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(1);
+	}
+
+	@Test
+	void cancellationDiscardsPrefetchedWindows() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		Flux<Integer> result = source.flux().windowUntil(i -> i == 1).hide()
+				.concatMap(window -> window.concatWith(Mono.never()), 4);
+
+		List<Integer> discarded = new ArrayList<>();
+		StepVerifier.create(result.doOnDiscard(Integer.class, discarded::add))
+		            .then(() -> source.next(1))
+		            .expectNext(1)
+		            .then(() -> source.next(2))
+		            .thenCancel()
+		            .verify();
+
+		assertThat(discarded).containsExactly(2);
+		source.assertCancelled();
+	}
+
+	@Test
+	void cancellationReleasesDeferredFusedWindow() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		Disposable subscription = source.flux().windowUntil(i -> true)
+				.concatMap(window -> window.concatWith(Mono.never()), 4)
+				.subscribe();
+
+		source.next(1);
+		subscription.dispose();
+
+		source.assertCancelled();
+	}
+
+	@Test
+	void cancellationDiscardsPrefetchedGroupsWithoutHook() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		Disposable subscription = source.flux().groupBy(i -> i).hide()
+				.concatMapDelayError(group -> group, true, 4)
+				.subscribe();
+
+		source.next(1, 2);
+		subscription.dispose();
+
+		source.assertCancelled();
 	}
 
 	@Test

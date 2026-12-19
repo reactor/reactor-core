@@ -73,7 +73,7 @@ import reactor.util.context.Context;
  *
  * @param <T> the input and output type
  */
-final class SinkManyUnicast<T> extends Flux<T> implements InternalManySink<T>, Disposable, Fuseable.QueueSubscription<T>, Fuseable {
+class SinkManyUnicast<T> extends Flux<T> implements InternalManySink<T>, Disposable, Fuseable.QueueSubscription<T>, Fuseable {
 
 	/**
 	 * Create a new {@link SinkManyUnicast} that will buffer on an internal queue in an

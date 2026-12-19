@@ -205,6 +205,7 @@ final class FluxMergeSequential<T, R> extends InternalFluxOperator<T, R> {
 			MergeSequentialInner<R> inner = new MergeSequentialInner<>(this, prefetch);
 
 			if (cancelled) {
+				Operators.onDiscardInner(t, actual.currentContext());
 				return;
 			}
 
@@ -221,6 +222,7 @@ final class FluxMergeSequential<T, R> extends InternalFluxOperator<T, R> {
 			}
 
 			if (cancelled) {
+				Operators.onDiscardInner(t, actual.currentContext());
 				return;
 			}
 

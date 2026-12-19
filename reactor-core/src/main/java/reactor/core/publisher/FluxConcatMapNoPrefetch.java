@@ -158,7 +158,7 @@ final class FluxConcatMapNoPrefetch<T, R> extends InternalFluxOperator<T, R> {
 			if (!STATE.compareAndSet(this, State.REQUESTED, State.ACTIVE)) {
 				switch (state) {
 					case CANCELLED:
-						Operators.onDiscard(t, currentContext());
+						Operators.onDiscardInner(t, currentContext());
 						break;
 					case TERMINATED:
 						Operators.onNextDropped(t, currentContext());
@@ -170,6 +170,10 @@ final class FluxConcatMapNoPrefetch<T, R> extends InternalFluxOperator<T, R> {
 			try {
 				Publisher<? extends R> p = mapper.apply(t);
 				Objects.requireNonNull(p, "The mapper returned a null Publisher");
+
+				if (inner.discardIfCancelled(t, null)) {
+					return;
+				}
 
 				if (p instanceof Callable) {
 					@SuppressWarnings("unchecked")
@@ -195,6 +199,9 @@ final class FluxConcatMapNoPrefetch<T, R> extends InternalFluxOperator<T, R> {
 				p.subscribe(inner);
 			}
 			catch (Throwable e) {
+				if (inner.discardIfCancelled(t, e)) {
+					return;
+				}
 				Context ctx = actual.currentContext();
 				Operators.onDiscard(t, ctx);
 				if (!maybeOnError(Operators.onNextError(t, e, ctx), ctx, upstream)) {

@@ -116,6 +116,22 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 		return super.scanUnsafe(key);
 	}
 
+	static void discardQueuedInners(Queue<?> queue, int sourceMode, Context context) {
+		if (sourceMode == Fuseable.SYNC) {
+			// Polling a synchronous source can generate new values on demand.
+			Operators.onDiscardQueueWithClear(queue, context, null);
+			return;
+		}
+		if (!queue.isEmpty()) {
+			Context cleanup = Operators.enableOnDiscard(null, value -> Operators.onDiscardInner(value, context));
+			Operators.onDiscardQueueWithClear(queue, cleanup, null);
+		}
+		if (sourceMode == Fuseable.ASYNC) {
+			// The fused source can own more than the polled values, e.g. a deferred window.
+			queue.clear();
+		}
+	}
+
 	static final class ConcatMapImmediate<T, R>
 			implements FluxConcatMapSupport<T, R> {
 
@@ -143,6 +159,7 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 		volatile boolean done;
 
 		volatile boolean cancelled;
+		volatile boolean upstreamCancelled;
 
 		volatile @Nullable Throwable error;
 
@@ -329,7 +346,8 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 
 				inner.cancel();
 				s.cancel();
-				Operators.onDiscardQueueWithClear(queue, this.ctx, null);
+				upstreamCancelled = true;
+				drain();
 			}
 		}
 
@@ -337,7 +355,15 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 			if (WIP.getAndIncrement(this) == 0) {
 				for (; ; ) {
 					if (cancelled) {
-						return;
+						// Cancelling the inner can synchronously request another window.
+						// Wait for upstream cancellation before releasing queued windows.
+						if (upstreamCancelled) {
+							discardQueuedInners(queue, sourceMode, this.ctx);
+						}
+						if (WIP.decrementAndGet(this) == 0) {
+							return;
+						}
+						continue;
 					}
 
 					if (!active) {
@@ -353,14 +379,12 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 							return;
 						}
 
-						boolean empty = v == null;
-
-						if (d && empty) {
+						if (d && v == null) {
 							actual.onComplete();
 							return;
 						}
 
-						if (!empty) {
+						if (v != null) {
 							Publisher<? extends R> p;
 
 							try {
@@ -368,6 +392,9 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 								"The mapper returned a null Publisher");
 							}
 							catch (Throwable e) {
+								if (inner.discardIfCancelled(v, e)) {
+									continue;
+								}
 								Operators.onDiscard(v, this.ctx);
 								Throwable e_ = Operators.onNextError(v, e, this.ctx, s);
 								if (e_ != null) {
@@ -378,6 +405,10 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 								else {
 									continue;
 								}
+							}
+
+							if (inner.discardIfCancelled(v, null)) {
+								continue;
 							}
 
 							if (sourceMode != Fuseable.SYNC) {
@@ -401,6 +432,9 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 									vr = callable.call();
 								}
 								catch (Throwable e) {
+									if (inner.discardIfCancelled(v, e)) {
+										continue;
+									}
 									Throwable e_ = Operators.onNextError(v, e, this.ctx, s);
 									if (e_ != null) {
 										actual.onError(Operators.onOperatorError(s, e, v,
@@ -507,6 +541,7 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 		volatile boolean done;
 
 		volatile boolean cancelled;
+		volatile boolean upstreamCancelled;
 
 		volatile @Nullable Throwable error;
 
@@ -673,7 +708,8 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 
 				inner.cancel();
 				s.cancel();
-				Operators.onDiscardQueueWithClear(queue, actual.currentContext(), null);
+				upstreamCancelled = true;
+				drain();
 			}
 		}
 
@@ -682,7 +718,15 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 				Context ctx = null;
 				for (; ; ) {
 					if (cancelled) {
-						return;
+						// Cancelling the inner can synchronously request another window.
+						// Wait for upstream cancellation before releasing queued windows.
+						if (upstreamCancelled) {
+							discardQueuedInners(queue, sourceMode, actual.currentContext());
+						}
+						if (WIP.decrementAndGet(this) == 0) {
+							return;
+						}
+						continue;
 					}
 
 					if (!active) {
@@ -710,9 +754,7 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 							return;
 						}
 
-						boolean empty = v == null;
-
-						if (d && empty) {
+						if (d && v == null) {
 							Throwable ex = Exceptions.terminate(ERROR, this);
 							if (ex != null && ex != TERMINATED) {
 								actual.onError(ex);
@@ -723,7 +765,7 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 							return;
 						}
 
-						if (!empty) {
+						if (v != null) {
 							Publisher<? extends R> p;
 
 							try {
@@ -734,6 +776,9 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 								if (ctx == null) {
 									ctx = actual.currentContext();
 								}
+								if (inner.discardIfCancelled(v, e)) {
+									continue;
+								}
 								Operators.onDiscard(v, ctx);
 								Throwable e_ = Operators.onNextError(v, e, ctx, s);
 								if (e_ != null) {
@@ -743,6 +788,10 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 								else {
 									continue;
 								}
+							}
+
+							if (inner.discardIfCancelled(v, null)) {
+								continue;
 							}
 
 							if (sourceMode != Fuseable.SYNC) {
@@ -766,6 +815,9 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 									vr = supplier.call();
 								}
 								catch (Throwable e) {
+									if (inner.discardIfCancelled(v, e)) {
+										continue;
+									}
 									//does the strategy apply? if so, short-circuit the delayError. In any case, don't cancel
 									if (ctx == null) {
 										ctx = actual.currentContext();
@@ -835,6 +887,21 @@ final class FluxConcatMap<T, R> extends InternalFluxOperator<T, R> {
 		ConcatMapInner(FluxConcatMapSupport<?, R> parent) {
 			super(Operators.emptySubscriber());
 			this.parent = parent;
+		}
+
+		// Mapping or calling a scalar publisher can cancel the subscription reentrantly.
+		// Let the caller resume the drain so that queued values are discarded as well.
+		boolean discardIfCancelled(Object value, @Nullable Throwable failure) {
+			if (!isCancelled()) {
+				return false;
+			}
+			Context ctx = currentContext();
+			Operators.onDiscardInner(value, ctx);
+			if (failure != null) {
+				Exceptions.throwIfFatal(failure);
+				Operators.onErrorDropped(failure, ctx);
+			}
+			return true;
 		}
 
 		@Override

@@ -198,6 +198,9 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 					queue.offer(g);
 					drain();
 				}
+				else {
+					Operators.onDiscard(value, actual.currentContext());
+				}
 			}
 			else {
 				g.onNext(value);
@@ -301,7 +304,7 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 			if (groupRemaining == 0) {
 				s.cancel();
 			}
-			else if (groupRemaining == 1) {
+			else if (groupRemaining == 1 && cancelled == 0) {
 				//there is an "extra" group count for the global cancellation, so the operator as a whole is still active
 				//we want at least one more group
 				s.request(Operators.unboundedOrPrefetch(prefetch));
@@ -458,7 +461,9 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 	}
 
 	static final class UnicastGroupedFlux<K, V> extends GroupedFlux<K, V>
-			implements Fuseable, QueueSubscription<V>, InnerProducer<V> {
+			implements Fuseable, QueueSubscription<V>, InnerProducer<V>, Operators.DiscardableInner {
+
+		boolean shared;
 
 		final K key;
 
@@ -494,6 +499,10 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 						"actual");
 
 		volatile boolean cancelled;
+
+		static final int FRESH = 0;
+		static final int SUBSCRIBED = 1;
+		static final int DISCARDED = 2;
 
 		volatile int once;
 		@SuppressWarnings("rawtypes")
@@ -677,7 +686,10 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 						a != null ? a.currentContext() : Context.empty()));
 				return;
 			}
-			if (outputFused) {
+			if (once == DISCARDED) {
+				discardQueue();
+			}
+			else if (outputFused) {
 				if (a != null) {
 					a.onNext(null); // in op-fusion, onNext(null) is the indicator of more data
 				}
@@ -705,8 +717,33 @@ final class FluxGroupBy<T, K, V> extends InternalFluxOperator<T, GroupedFlux<K, 
 		}
 
 		@Override
+		public void markShared() {
+			shared = true;
+		}
+
+		@Override
+		public void cancelIfUnsubscribed() {
+			if (!shared && ONCE.compareAndSet(this, FRESH, DISCARDED)) {
+				cancelled = true;
+				doTerminate();
+				discardQueue();
+			}
+		}
+
+		void discardQueue() {
+			// An in-flight onNext can still offer a value after the group is removed.
+			if (WIP.getAndIncrement(this) == 0) {
+				int missed = 1;
+				do {
+					Operators.onDiscardQueueWithClear(queue, context, null);
+					missed = WIP.addAndGet(this, -missed);
+				} while (missed != 0);
+			}
+		}
+
+		@Override
 		public void subscribe(CoreSubscriber<? super V> actual) {
-			if (once == 0 && ONCE.compareAndSet(this, 0, 1)) {
+			if (once == FRESH && ONCE.compareAndSet(this, FRESH, SUBSCRIBED)) {
 				actual.onSubscribe(this);
 				ACTUAL.lazySet(this, actual);
 				drain();
