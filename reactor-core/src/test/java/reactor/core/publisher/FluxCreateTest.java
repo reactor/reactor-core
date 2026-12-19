@@ -5,6 +5,8 @@
 
 package reactor.core.publisher;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.time.Duration;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -39,6 +41,7 @@ import reactor.core.scheduler.Schedulers;
 import reactor.test.ParameterizedTestWithName;
 import reactor.test.StepVerifier;
 import reactor.test.StepVerifier.Step;
+import reactor.test.StepVerifierOptions;
 import reactor.test.subscriber.AssertSubscriber;
 import reactor.test.util.RaceTestUtils;
 import reactor.util.context.Context;
@@ -1128,11 +1131,35 @@ class FluxCreateTest {
 			s.onDispose(() -> queue.close());
 		}, overflowStrategy);
 
-		StepVerifier.create(created.take(count, false).publishOn(Schedulers.parallel(), 1000))
-		            .expectNextCount(count)
-		            .as(overflowStrategy + (slowProducer ? " with slow producer" : " with fast producer"))
-		            .expectComplete()
-		            .verify(Duration.ofSeconds(10));
+		String scenario = overflowStrategy + (slowProducer ? " with slow producer" : " with fast producer");
+		String hookKey = "FluxCreateTest." + scenario;
+		StringWriter diagnostics = new StringWriter();
+		PrintWriter out = new PrintWriter(diagnostics);
+		Schedulers.onHandleError(hookKey, (thread, error) -> {
+			out.println("Scheduler error on " + thread.getName());
+			error.printStackTrace(out);
+		});
+		try {
+			StepVerifier.create(created.take(count, false).publishOn(Schedulers.parallel(), 1000),
+					StepVerifierOptions.create().scenarioName(scenario))
+			            .expectNextCount(count)
+			            .expectComplete()
+			            .verify(Duration.ofSeconds(10));
+		}
+		catch (AssertionError failure) {
+			// Include diagnostics in the failure since CI doesn't show test output.
+			Thread.getAllStackTraces().forEach((thread, stack) -> {
+				out.println(thread.getName() + " " + thread.getState());
+				for (StackTraceElement frame : stack) {
+					out.println("\tat " + frame);
+				}
+			});
+			throw new AssertionError(failure.getMessage() + "\n" + diagnostics, failure);
+		}
+		finally {
+			Schedulers.resetOnHandleError(hookKey);
+			queue.close();
+		}
 	}
 
 	private static class TestQueue {
