@@ -365,6 +365,9 @@ final class FluxPublishMulticast<T, R> extends InternalFluxOperator<T, R> implem
 								return;
 							}
 
+							if (n > 1) {
+								Operators.markInnerShared(v);
+							}
 							for (int i = 0; i < n; i++) {
 								a[i].actual.onNext(v);
 							}
@@ -484,6 +487,9 @@ final class FluxPublishMulticast<T, R> extends InternalFluxOperator<T, R> implem
 								break;
 							}
 
+							if (n > 1) {
+								Operators.markInnerShared(v);
+							}
 							for (int i = 0; i < n; i++) {
 								a[i].actual.onNext(v);
 							}

@@ -20,6 +20,7 @@ import org.reactivestreams.Subscription;
 import reactor.core.CoreSubscriber;
 import reactor.core.Disposable;
 import reactor.core.Scannable;
+import reactor.util.concurrent.Queues;
 import reactor.util.context.Context;
 
 import static reactor.core.Exceptions.wrapSource;
@@ -100,6 +101,53 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 		return super.scanUnsafe(key);
 	}
 
+	static final class WindowSink<T> extends SinkManyUnicast<T> implements Operators.DiscardableInner {
+
+		boolean shared;
+
+		final Context discardContext;
+
+		WindowSink(Context context) {
+			super(Queues.<T>unbounded().get());
+			this.discardContext = Operators.discardHookOnly(context);
+		}
+
+		WindowSink(Queue<T> queue, Disposable onTerminate, Context context) {
+			super(queue, onTerminate);
+			this.discardContext = Operators.discardHookOnly(context);
+		}
+
+		@Override
+		public void markShared() {
+			shared = true;
+		}
+
+		@Override
+		public void cancelIfUnsubscribed() {
+			if (!shared && ONCE.compareAndSet(this, 0, 1)) {
+				cancelled = true;
+				doTerminate();
+				clear();
+			}
+		}
+
+		@Override
+		void drain(@Nullable T dataSignalOfferedBeforeDrain) {
+			// An offer can race with discard. Only clear() serializes these two consumers.
+			if (cancelled && actual == null) {
+				clear();
+			}
+			else {
+				super.drain(dataSignalOfferedBeforeDrain);
+			}
+		}
+
+		@Override
+		public Context currentContext() {
+			return actual == null ? discardContext : super.currentContext();
+		}
+	}
+
 	static final class WindowExactSubscriber<T>
 			implements Disposable, InnerOperator<T, Flux<T>> {
 
@@ -158,7 +206,7 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 			if (cancelled == 0 && i == 0) {
 				WINDOW_COUNT.getAndIncrement(this);
 
-				w = Sinks.unsafe().many().unicast().onBackpressureBuffer(processorQueueSupplier.get(), this);
+				w = new WindowSink<>(processorQueueSupplier.get(), this, actual.currentContext());
 				window = w;
 
 				actual.onNext(w.asFlux());
@@ -330,7 +378,7 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 			if (i == 0) {
 				WINDOW_COUNT.getAndIncrement(this);
 
-				w = Sinks.unsafe().many().unicast().onBackpressureBuffer(processorQueueSupplier.get(), this);
+				w = new WindowSink<>(processorQueueSupplier.get(), this, ctx);
 				window = w;
 
 				actual.onNext(w.asFlux());
@@ -537,7 +585,8 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 				if (cancelled == 0) {
 					WINDOW_COUNT.getAndIncrement(this);
 
-					Sinks.Many<T> w = Sinks.unsafe().many().unicast().onBackpressureBuffer(processorQueueSupplier.get(), this);
+					// Other windows may still deliver these values.
+					Sinks.Many<T> w = new WindowSink<>(processorQueueSupplier.get(), this, Context.empty());
 
 					offer(w);
 
@@ -619,13 +668,19 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 				long r = requested;
 				long e = 0;
 
-				while (e != r) {
+				while (e != r && cancelled == 0) {
 					boolean d = done;
 
 					Sinks.Many<T> t = q.poll();
 
 					boolean empty = t == null;
 
+					if (cancelled != 0) {
+						if (t != null) {
+							((WindowSink<T>) t).cancelIfUnsubscribed();
+						}
+						break;
+					}
 					if (checkTerminated(d, empty, a, q)) {
 						return;
 					}
@@ -639,7 +694,13 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 					e++;
 				}
 
-				if (e == r) {
+				if (cancelled != 0) {
+					Sinks.Many<T> w;
+					while ((w = q.poll()) != null) {
+						((WindowSink<T>) w).cancelIfUnsubscribed();
+					}
+				}
+				else if (e == r) {
 					if (checkTerminated(done, q.isEmpty(), a, q)) {
 						return;
 					}
@@ -657,11 +718,6 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 		}
 
 		boolean checkTerminated(boolean d, boolean empty, Subscriber<?> a, Queue<?> q) {
-			if (cancelled == 1) {
-				q.clear();
-				return true;
-			}
-
 			if (d) {
 				Throwable e = error;
 
@@ -703,6 +759,7 @@ final class FluxWindow<T> extends InternalFluxOperator<T, Flux<T>> {
 		public void cancel() {
 			if (CANCELLED.compareAndSet(this, 0, 1)) {
 				dispose();
+				drain();
 			}
 		}
 

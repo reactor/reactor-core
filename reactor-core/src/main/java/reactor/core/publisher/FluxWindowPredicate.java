@@ -10,7 +10,6 @@ import java.util.Queue;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -100,11 +99,6 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		return super.scanUnsafe(key);
 	}
 
-	static Context discardHookOnly(Context context) {
-		Consumer<Object> hook = context.getOrDefault(Hooks.KEY_ON_DISCARD, null);
-		return hook == null ? Context.empty() : Context.of(Hooks.KEY_ON_DISCARD, hook);
-	}
-
 	static final class WindowPredicateMain<T>
 			implements Fuseable.QueueSubscription<Flux<T>>,
 			           InnerOperator<T, Flux<T>> {
@@ -169,7 +163,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 				Mode mode) {
 			this.actual = actual;
 			this.ctx = actual.currentContext();
-			this.discardContext = discardHookOnly(ctx);
+			this.discardContext = Operators.discardHookOnly(ctx);
 			this.queue = queue;
 			this.groupQueueSupplier = groupQueueSupplier;
 			this.prefetch = prefetch;
@@ -605,7 +599,9 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 	}
 
 	static final class WindowFlux<T> extends Flux<T>
-			implements Fuseable, Fuseable.QueueSubscription<T>, InnerOperator<T, T> {
+			implements Fuseable, Fuseable.QueueSubscription<T>, InnerOperator<T, T>, Operators.DiscardableInner {
+
+		boolean shared;
 
 		final Queue<T> queue;
 
@@ -802,7 +798,7 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 		void releaseSubscriber() {
 			// A fused subscriber can clear the queue after termination, so the discard
 			// hook stays.
-			ctx = discardHookOnly(ctx);
+			ctx = Operators.discardHookOnly(ctx);
 			actual = null;
 		}
 
@@ -861,6 +857,18 @@ final class FluxWindowPredicate<T> extends InternalFluxOperator<T, Flux<T>>
 			propagateTerminate();
 
 			drain();
+		}
+
+		@Override
+		public void markShared() {
+			shared = true;
+		}
+
+		@Override
+		public void cancelIfUnsubscribed() {
+			if (!shared && ONCE.compareAndSet(this, 0, 1)) {
+				cancel();
+			}
 		}
 
 		@Override

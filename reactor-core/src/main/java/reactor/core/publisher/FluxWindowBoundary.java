@@ -132,7 +132,7 @@ final class FluxWindowBoundary<T, U> extends InternalFluxOperator<T, Flux<T>> {
 				Queue<T> processorQueue) {
 			this.actual = actual;
 			this.processorQueueSupplier = processorQueueSupplier;
-			this.window = Sinks.unsafe().many().unicast().onBackpressureBuffer(processorQueue, this);
+			this.window = new FluxWindow.WindowSink<>(processorQueue, this, actual.currentContext());
 			WINDOW_COUNT.lazySet(this, 2);
 			this.boundary = new WindowBoundaryOther<>(this);
 			this.queue = Queues.unboundedMultiproducer().get();
@@ -324,7 +324,7 @@ final class FluxWindowBoundary<T, U> extends InternalFluxOperator<T, Flux<T>> {
 
 								WINDOW_COUNT.getAndIncrement(this);
 
-								w = Sinks.unsafe().many().unicast().onBackpressureBuffer(pq, this);
+								w = new FluxWindow.WindowSink<>(pq, this, actual.currentContext());
 								window = w;
 
 								a.onNext(w.asFlux());

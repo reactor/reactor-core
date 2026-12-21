@@ -1309,6 +1309,8 @@ final class FluxReplay<T> extends ConnectableFlux<T>
 
 			produced++;
 
+			// A later subscriber can receive this inner even with only one subscriber now.
+			Operators.markInnerShared(t);
 			b.add(t);
 
 			final ReplaySubscription<T>[] subscribers = this.subscribers;

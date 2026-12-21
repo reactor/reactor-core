@@ -48,6 +48,35 @@ import static reactor.core.Fuseable.NONE;
  */
 public abstract class Operators {
 
+	// A flattening operator that abandons an inner before subscribing can release
+	// Reactor-owned windows and groups without starting an arbitrary publisher.
+	interface DiscardableInner {
+		// A multicast or replay can still deliver this inner to another subscriber.
+		void markShared();
+
+		void cancelIfUnsubscribed();
+	}
+
+	static void markInnerShared(@Nullable Object value) {
+		if (value instanceof DiscardableInner) {
+			((DiscardableInner) value).markShared();
+		}
+	}
+
+	// A normal discard (e.g. filter on one branch of a shared Flux) does not
+	// imply that the window has been abandoned by its intended subscriber.
+	static void onDiscardInner(Object element, Context context) {
+		if (element instanceof DiscardableInner) {
+			((DiscardableInner) element).cancelIfUnsubscribed();
+		}
+		onDiscard(element, context);
+	}
+
+	static Context discardHookOnly(Context context) {
+		Consumer<Object> hook = context.getOrDefault(Hooks.KEY_ON_DISCARD, null);
+		return hook == null ? Context.empty() : Context.of(Hooks.KEY_ON_DISCARD, hook);
+	}
+
 	/**
 	 * Cap an addition to Long.MAX_VALUE
 	 *

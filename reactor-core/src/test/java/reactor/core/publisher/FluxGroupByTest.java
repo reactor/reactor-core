@@ -6,12 +6,14 @@
 package reactor.core.publisher;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -21,20 +23,87 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.reactivestreams.Subscription;
 import reactor.core.CoreSubscriber;
+import reactor.core.Disposable;
 import reactor.core.Fuseable;
 import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.FluxOperatorTest;
+import reactor.test.publisher.TestPublisher;
 import reactor.test.subscriber.AssertSubscriber;
+import reactor.test.util.RaceTestUtils;
 import reactor.util.concurrent.Queues;
+import reactor.util.context.Context;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
 public class FluxGroupByTest extends
                              FluxOperatorTest<String, GroupedFlux<Integer, String>> {
+
+	@Test
+	void discardingQueuedGroupsDoesNotReplenishCancelledSource() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicLong requested = new AtomicLong();
+		List<Integer> discarded = new ArrayList<>();
+		Disposable subscription = source.flux().doOnRequest(requested::addAndGet)
+				.groupBy(i -> i, 4).hide()
+				.concatMap(group -> group, 4)
+				.doOnDiscard(Integer.class, discarded::add)
+				.subscribe();
+
+		source.next(1, 2, 3);
+		long beforeCancel = requested.get();
+		subscription.dispose();
+
+		source.assertCancelled();
+		assertThat(requested).hasValue(beforeCancel);
+		assertThat(discarded).containsExactly(2, 3);
+	}
+
+	@Test
+	void cancellingMainPreservesDemandForSubscribedGroup() {
+		StepVerifier.create(Flux.range(1, 3).groupBy(i -> 0, 1).take(1).flatMap(group -> group))
+		            .expectNext(1, 2, 3)
+		            .expectComplete()
+		            .verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void cancelledMainDiscardsValueForNewKeyWhileExistingGroupStillConsumes() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> discarded = new ArrayList<>();
+		StepVerifier.create(source.flux().groupBy(i -> i % 2).take(1)
+		                          .flatMap(group -> group)
+		                          .doOnDiscard(Integer.class, discarded::add))
+		            .then(() -> source.emit(1, 2, 3))
+		            .expectNext(1, 3)
+		            .verifyComplete();
+
+		assertThat(discarded).containsExactly(2);
+	}
+
+	@Test
+	void discardRacingInFlightGroupValueReleasesEachValueOnce() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> discarded = new ArrayList<>();
+		AtomicReference<GroupedFlux<Integer, Integer>> group = new AtomicReference<>();
+		source.flux().groupBy(i -> 0).take(1)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe(group::set);
+		source.next(1);
+
+		// The main already looked up this group before cancellation removed it.
+		FluxGroupBy.UnicastGroupedFlux<Integer, Integer> inner =
+				(FluxGroupBy.UnicastGroupedFlux<Integer, Integer>) group.get();
+		RaceTestUtils.race(() -> inner.onNext(2),
+				() -> Operators.onDiscardInner(inner, Context.empty()));
+		Operators.onDiscardInner(inner, Context.empty());
+
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(1, 2);
+	}
 
 	@Test
 	// see https://github.com/reactor/reactor-core/issues/3554

@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 
@@ -50,6 +51,38 @@ import static reactor.core.publisher.Sinks.EmitFailureHandler.FAIL_FAST;
 
 public class FluxWindowPredicateTest extends
                                      FluxOperatorTest<String, Flux<String>> {
+
+	@Test
+	void windowInFlightWhenFlatteningOperatorCancels() {
+		assertInFlightWindowReleased(windows -> windows.flatMap(window -> window));
+		assertInFlightWindowReleased(windows -> windows.flatMapSequential(window -> window));
+		assertInFlightWindowReleased(windows -> windows.concatMap(window -> window));
+		assertInFlightWindowReleased(windows -> windows.switchMap(window -> window));
+	}
+
+	private void assertInFlightWindowReleased(Function<Flux<Flux<Integer>>, Flux<Integer>> flatten) {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+		List<Integer> discarded = new ArrayList<>();
+		List<Integer> received = new ArrayList<>();
+
+		source.flux().windowUntil(i -> i == 2, true)
+		      .doOnNext(window -> {
+			      // The second window is on its way to the operator when it cancels.
+			      if (!received.isEmpty()) {
+				      subscription.get().cancel();
+			      }
+		      })
+		      .transform(flatten)
+		      .doOnSubscribe(subscription::set)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe(received::add);
+
+		source.next(1, 2);
+		source.assertCancelled();
+		assertThat(received).containsExactly(1);
+		assertThat(discarded).containsExactly(2);
+	}
 
 	//https://github.com/reactor/reactor-core/issues/2744
 	@Test

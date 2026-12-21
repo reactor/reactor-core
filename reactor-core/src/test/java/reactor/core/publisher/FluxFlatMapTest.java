@@ -25,6 +25,7 @@ import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 
 import reactor.core.CoreSubscriber;
+import reactor.core.Disposable;
 import reactor.core.Exceptions;
 import reactor.core.Fuseable;
 import reactor.core.Scannable;
@@ -39,6 +40,7 @@ import reactor.test.util.TestLogger;
 import reactor.util.Logger;
 import reactor.util.Loggers;
 import reactor.util.concurrent.Queues;
+import reactor.util.context.Context;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -47,6 +49,250 @@ import static reactor.core.publisher.Sinks.EmitFailureHandler.FAIL_FAST;
 public class FluxFlatMapTest {
 
 	private static final Logger LOGGER = Loggers.getLogger(FluxFlatMapTest.class);
+
+	@Test
+	void cancellationWhileMappingReleasesUnsubscribedInner() {
+		assertInnerReleased(source -> source.windowUntil(i -> false));
+		assertInnerReleased(source -> source.groupBy(i -> i));
+		assertInnerReleased(source -> source.window(5));
+		assertInnerReleased(source -> source.window(5, 10));
+	}
+
+	private void assertInnerReleased(Function<Flux<Integer>, Flux<? extends Flux<Integer>>> factory) {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+		List<Integer> discarded = new ArrayList<>();
+
+		factory.apply(source.flux())
+		       .flatMap(inner -> {
+			       // Cancel between receiving the inner and adding its subscriber.
+			       subscription.get().cancel();
+			       return inner;
+		       })
+		       .doOnSubscribe(subscription::set)
+		       .doOnDiscard(Integer.class, discarded::add)
+		       .subscribe();
+
+		source.next(1);
+
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(1);
+	}
+
+	@Test
+	void windowUntilFlatMapTakeDiscardsWindowDuringConcurrentCancellation() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		TestPublisher<Void> releaseFirst = TestPublisher.create();
+		AtomicBoolean first = new AtomicBoolean(true);
+		List<Integer> discarded = new ArrayList<>();
+
+		Flux<Integer> result = source.flux()
+				.windowUntil(i -> i == 2, true)
+				.flatMap(window -> {
+					if (first.getAndSet(false)) {
+						return window.delayUntil(i -> releaseFirst.flux());
+					}
+					// The second window already holds 2. Let take(1) cancel on another
+					// thread before flatMap can subscribe to this window.
+					Mono.fromRunnable(releaseFirst::complete)
+					    .subscribeOn(Schedulers.boundedElastic())
+					    .block(Duration.ofSeconds(5));
+					return window;
+				})
+				.take(1)
+				.doOnDiscard(Integer.class, discarded::add);
+
+		StepVerifier.create(result)
+		            .then(() -> source.next(1, 2))
+		            .expectNext(1)
+		            .expectComplete()
+		            .verify(Duration.ofSeconds(10));
+
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(2);
+	}
+
+	@Test
+	void cancellingFlatMapLeavesSharedWindowAvailableToOtherSubscriber() {
+		assertWindowAvailableToOtherSubscriber(Flux.just(1).windowUntil(i -> false).publish().autoConnect(2));
+	}
+
+	@Test
+	void cancellingFlatMapLeavesCachedWindowAvailableToLateSubscriber() {
+		assertWindowAvailableToOtherSubscriber(Flux.just(1).windowUntil(i -> false).cache());
+	}
+
+	@Test
+	void cancellingFlatMapLeavesReplayedWindowAvailableToLateSubscriber() {
+		assertWindowAvailableToOtherSubscriber(Flux.just(1).windowUntil(i -> false).replay(1).autoConnect());
+	}
+
+	private void assertWindowAvailableToOtherSubscriber(Flux<Flux<Integer>> shared) {
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+
+		shared.flatMap(window -> {
+			subscription.get().cancel();
+			return window;
+		}).doOnSubscribe(subscription::set).subscribe();
+
+		StepVerifier.create(shared.flatMap(window -> window))
+		            .expectNext(1)
+		            .verifyComplete();
+	}
+
+	@Test
+	void cancellingFlatMapInPublishSelectorLeavesGroupAvailableToOtherSubscriber() {
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+		Flux<Integer> result = Flux.just(1).groupBy(i -> i).publish(groups -> Flux.merge(
+				groups.flatMap(group -> {
+					subscription.get().cancel();
+					return group;
+				}).doOnSubscribe(subscription::set),
+				groups.flatMap(group -> group)));
+
+		StepVerifier.create(result.take(1))
+		            .expectNext(1)
+		            .expectComplete()
+		            .verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void abandonedWindowUsesDiscardHookFromOwner() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> discarded = new ArrayList<>();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+
+		source.flux().window(5)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .flatMap(window -> {
+			      subscription.get().cancel();
+			      return window;
+		      })
+		      .doOnSubscribe(subscription::set)
+		      .subscribe();
+
+		source.next(1);
+		source.assertCancelled();
+		assertThat(discarded).containsExactly(1);
+	}
+
+	@Test
+	void cancellingWithQueuedOverlappingWindowsReleasesSource() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> discarded = new ArrayList<>();
+		Disposable subscription = source.flux().window(3, 1)
+				.concatMap(window -> window.concatWith(Mono.never()), 1)
+				.doOnDiscard(Integer.class, discarded::add)
+				.subscribe();
+
+		source.next(1, 2, 3);
+		subscription.dispose();
+
+		source.assertCancelled();
+		assertThat(discarded).isEmpty();
+	}
+
+	@Test
+	void filteringSharedWindowLeavesItAvailableToOtherSubscriber() {
+		Flux<Flux<Integer>> windows = Flux.just(1).windowUntil(i -> false)
+				.publish().autoConnect(2);
+
+		windows.filter(window -> false).subscribe();
+
+		StepVerifier.create(windows.flatMap(window -> window))
+		            .expectNext(1)
+		            .verifyComplete();
+	}
+
+	@Test
+	void skippedOverlappingWindowDoesNotDiscardSharedValues() {
+		List<Integer> discarded = new ArrayList<>();
+		Flux<Integer> result = Flux.range(1, 3).window(3, 1).skip(1)
+				.flatMap(window -> window)
+				.doOnDiscard(Integer.class, discarded::add);
+
+		StepVerifier.create(result)
+		            .expectNext(2, 3, 3)
+		            .verifyComplete();
+
+		assertThat(discarded).isEmpty();
+	}
+
+	@Test
+	void abandonedOverlappingWindowReleasesSourceWithoutDiscardingSharedValues() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> discarded = new ArrayList<>();
+		AtomicReference<Subscription> subscription = new AtomicReference<>();
+
+		source.flux().window(3, 1)
+		      .flatMap(window -> {
+			      subscription.get().cancel();
+			      return window;
+		      })
+		      .doOnSubscribe(subscription::set)
+		      .doOnDiscard(Integer.class, discarded::add)
+		      .subscribe();
+
+		source.next(1);
+		source.assertCancelled();
+		assertThat(discarded).isEmpty();
+	}
+
+	@Test
+	void discardRacingWindowSubscriptionReleasesValueOnce() {
+		List<Integer> discarded = new ArrayList<>();
+		AtomicReference<Flux<Integer>> window = new AtomicReference<>();
+		Flux.just(1).windowUntil(i -> true)
+		    .doOnDiscard(Integer.class, discarded::add)
+		    .subscribe(window::set);
+
+		AssertSubscriber<Integer> subscriber = AssertSubscriber.create();
+		RaceTestUtils.race(() -> window.get().subscribe(subscriber),
+				() -> Operators.onDiscardInner(window.get(), Context.empty()));
+
+		if (discarded.isEmpty()) {
+			subscriber.assertValues(1).assertComplete().assertNoError();
+		}
+		else {
+			assertThat(discarded).containsExactly(1);
+			subscriber.assertNoValues().assertError(IllegalStateException.class);
+		}
+	}
+
+	@Test
+	void discardReleasesWindowWithoutHook() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		AtomicReference<Flux<Integer>> window = new AtomicReference<>();
+		source.flux().windowUntil(i -> false).take(1).subscribe(window::set);
+		source.next(1);
+		source.assertNotCancelled();
+
+		Operators.onDiscardInner(window.get(), Context.empty());
+
+		source.assertCancelled();
+	}
+
+	@Test
+	void discardLeavesSubscribedWindowAndUserPublishersAlone() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		List<Integer> received = new ArrayList<>();
+		source.flux().windowUntil(i -> false).subscribe(window -> {
+			window.subscribe(received::add);
+			Operators.onDiscardInner(window, Context.empty());
+		});
+		source.emit(1, 2);
+		assertThat(received).containsExactly(1, 2);
+
+		TestPublisher<Integer> cold = TestPublisher.createCold();
+		Operators.onDiscardInner(cold.flux(), Context.empty());
+		cold.assertWasNotSubscribed();
+
+		Sinks.Many<Integer> sink = Sinks.unsafe().many().unicast().onBackpressureBuffer();
+		Operators.onDiscardInner(sink.asFlux(), Context.empty());
+		sink.emitNext(1, FAIL_FAST);
+		sink.emitComplete(FAIL_FAST);
+		StepVerifier.create(sink.asFlux()).expectNext(1).verifyComplete();
+	}
 
 	@Test
 	void completeVsErrorLoop() throws InterruptedException {

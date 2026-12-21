@@ -877,7 +877,9 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 	}
 
 	static final class InnerWindow<T> extends Flux<T>
-			implements InnerProducer<T>, Runnable {
+			implements InnerProducer<T>, Runnable, Operators.DiscardableInner {
+
+		boolean shared;
 
 		static final Disposable DISPOSED = Disposables.disposed();
 
@@ -938,6 +940,18 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 			}
 
 			this.createTime = parent.now();
+		}
+
+		@Override
+		public void markShared() {
+			shared = true;
+		}
+
+		@Override
+		public void cancelIfUnsubscribed() {
+			if (!shared && !hasSubscribedOnce(markSubscribedOnce(this))) {
+				cancel();
+			}
 		}
 
 		@Override
@@ -1821,10 +1835,7 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 					return;
 				}
 
-				Sinks.Many<T> w = Sinks.unsafe()
-				                       .many()
-				                       .unicast()
-				                       .onBackpressureBuffer();
+				Sinks.Many<T> w = new FluxWindow.WindowSink<>(actual.currentContext());
 				window = w;
 
 				long r = requested;
@@ -1886,10 +1897,7 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 					long r = requested;
 
 					if (r != 0L) {
-						w = Sinks.unsafe()
-						         .many()
-						         .unicast()
-						         .onBackpressureBuffer();
+						w = new FluxWindow.WindowSink<>(actual.currentContext());
 						window = w;
 						actual.onNext(w.asFlux());
 						if (r != Long.MAX_VALUE) {
@@ -2018,10 +2026,7 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 					if (isHolder) {
 						w.emitComplete(Sinks.EmitFailureHandler.FAIL_FAST);
 						count = 0;
-						w = Sinks.unsafe()
-						         .many()
-						         .unicast()
-						         .onBackpressureBuffer();
+						w = new FluxWindow.WindowSink<>(actual.currentContext());
 						window = w;
 
 						long r = requested;
@@ -2056,10 +2061,7 @@ final class FluxWindowTimeout<T> extends InternalFluxOperator<T, Flux<T>> {
 						long r = requested;
 
 						if (r != 0L) {
-							w = Sinks.unsafe()
-							         .many()
-							         .unicast()
-							         .onBackpressureBuffer();
+							w = new FluxWindow.WindowSink<>(actual.currentContext());
 							window = w;
 							actual.onNext(w.asFlux());
 							if (r != Long.MAX_VALUE) {

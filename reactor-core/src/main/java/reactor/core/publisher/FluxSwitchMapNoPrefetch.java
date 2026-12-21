@@ -165,7 +165,7 @@ final class FluxSwitchMapNoPrefetch<T, R> extends InternalFluxOperator<T, R> {
 
 			long state = incrementIndex(this);
 			if (state == TERMINATED) {
-				Operators.onDiscard(t, this.actual.currentContext());
+				Operators.onDiscardInner(t, this.actual.currentContext());
 				return;
 			}
 
