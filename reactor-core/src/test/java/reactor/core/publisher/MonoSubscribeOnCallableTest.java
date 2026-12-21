@@ -7,15 +7,78 @@ package reactor.core.publisher;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.reactivestreams.Subscription;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.Scannable;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.ParameterizedTestWithName;
 import reactor.test.StepVerifier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class MonoSubscribeOnCallableTest {
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void cancelInOnNextDoesNotDisposeLateTask(boolean initialRequest) {
+		AtomicReference<Disposable> lastTask = new AtomicReference<>();
+		Scheduler scheduler = new Scheduler() {
+			@Override
+			public Disposable schedule(Runnable task) {
+				// Force cancellation to happen before schedule returns the handle.
+				task.run();
+				Disposable handle = Disposables.single();
+				lastTask.set(handle);
+				return handle;
+			}
+
+			@Override
+			public Worker createWorker() {
+				throw new UnsupportedOperationException();
+			}
+		};
+
+		BaseSubscriber<Integer> subscriber = new BaseSubscriber<Integer>() {
+			@Override
+			protected void hookOnSubscribe(Subscription subscription) {
+				if (initialRequest) {
+					request(1);
+				}
+			}
+
+			@Override
+			protected void hookOnNext(Integer value) {
+				cancel();
+			}
+		};
+
+		Mono.fromCallable(() -> 1).subscribeOn(scheduler).subscribe(subscriber);
+		if (!initialRequest) {
+			subscriber.request(1);
+		}
+
+		assertThat(subscriber.isDisposed()).isTrue();
+		assertThat(lastTask.get().isDisposed()).isFalse();
+	}
+
+	@Test
+	void cancelBeforeExecutionDisposesLateTask() {
+		Disposable task = Disposables.single();
+		FluxSubscribeOnCallable.CallableSubscribeOnSubscription<Integer> subscription =
+				new FluxSubscribeOnCallable.CallableSubscribeOnSubscription<>(
+						new BaseSubscriber<Integer>() {}, () -> 1, Schedulers.single());
+
+		subscription.cancel();
+		subscription.setMainFuture(task);
+
+		assertThat(task.isDisposed()).isTrue();
+	}
 
 	@Test
 	public void normal() {
