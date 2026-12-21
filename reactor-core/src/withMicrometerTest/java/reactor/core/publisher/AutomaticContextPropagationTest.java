@@ -85,6 +85,53 @@ public class AutomaticContextPropagationTest {
 	}
 
 	@Test
+	void blockingIteratorDoesNotRestoreThreadLocalsForEachElement() {
+		AtomicInteger writes = new AtomicInteger();
+		String key = KEY + ".writes";
+		ThreadLocal<String> local = ThreadLocal.withInitial(() -> "consumer");
+		ContextRegistry.getInstance().registerThreadLocalAccessor(key, local::get, value -> {
+			writes.incrementAndGet();
+			local.set(value);
+		}, local::remove);
+		try {
+			List<Integer> counts = new ArrayList<>();
+			Iterable<Integer> iterable = Flux.deferContextual(ctx -> {
+				assertThat(ctx.<String>get(key)).isEqualTo("upstream");
+				return Flux.range(1, 3);
+			})
+					.doOnNext(i -> counts.add(writes.get()))
+					.contextWrite(Context.of(key, "upstream"))
+					.toIterable(8);
+
+			assertThat(iterable).containsExactly(1, 2, 3);
+			assertThat(counts).hasSize(3).containsOnly(counts.get(0));
+			assertThat(local.get()).isEqualTo("consumer");
+		}
+		finally {
+			ContextRegistry.getInstance().removeThreadLocalAccessor(key);
+			local.remove();
+		}
+	}
+
+	@Test
+	void customBlockingQueueSeesDownstreamThreadLocals() {
+		REF.set("consumer");
+		List<String> values = new ArrayList<>();
+		Iterable<Integer> iterable = Flux.range(1, 3)
+				.contextWrite(Context.of(KEY, "upstream"))
+				.toIterable(8, () -> new ArrayBlockingQueue<Integer>(8) {
+					@Override
+					public boolean offer(Integer value) {
+						values.add(REF.get());
+						return super.offer(value);
+					}
+				});
+
+		assertThat(iterable).containsExactly(1, 2, 3);
+		assertThat(values).containsExactly("consumer", "consumer", "consumer");
+	}
+
+	@Test
 	void threadLocalsPresentAfterSubscribeOn() {
 		AtomicReference<String> tlValue = new AtomicReference<>();
 

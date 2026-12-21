@@ -9868,13 +9868,8 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 */
 	public final Iterable<T> toIterable(int batchSize, @Nullable Supplier<Queue<T>>
 			queueProvider) {
-		final Supplier<Queue<T>> provider;
-		if(queueProvider == null){
-			provider = Queues.get(batchSize);
-		}
-		else{
-			provider = () -> Hooks.wrapQueue(queueProvider.get());
-		}
+		Supplier<Queue<T>> provider = queueProvider == null ? null :
+				() -> Hooks.wrapQueue(queueProvider.get());
 		Supplier<Context> contextSupplier =
 				ContextPropagationSupport.shouldPropagateContextToThreadLocals() ?
 						ContextPropagation::contextCaptureToEmpty : Context::empty;
@@ -9914,12 +9909,10 @@ public abstract class Flux<T> implements CorePublisher<T> {
 	 * @return a {@link Stream} of unknown size with onClose attached to {@link Subscription#cancel()}
 	 */
 	public final Stream<T> toStream(int batchSize) {
-		final Supplier<Queue<T>> provider;
-		provider = Queues.get(batchSize);
 		Supplier<Context> contextSupplier =
 				ContextPropagationSupport.shouldPropagateContextToThreadLocals() ?
 						ContextPropagation::contextCaptureToEmpty : Context::empty;
-		return new BlockingIterable<>(this, batchSize, provider, contextSupplier).stream();
+		return new BlockingIterable<>(this, batchSize, null, contextSupplier).stream();
 	}
 
 	/**
