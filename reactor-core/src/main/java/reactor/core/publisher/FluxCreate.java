@@ -262,7 +262,25 @@ final class FluxCreate<T> extends Flux<T> implements SourceProducer<T> {
 
 		@Override
 		public FluxSink<T> onRequest(LongConsumer consumer) {
-			sink.onPushPullRequest(consumer);
+			Objects.requireNonNull(consumer, "onRequest");
+			sink.onPushPullRequest(n -> {
+				try {
+					consumer.accept(n);
+				}
+				catch (Throwable e) {
+					Exceptions.throwIfFatal(e);
+					// request() must return normally: a downstream operator calling it
+					// from its drain loop would otherwise stop draining for good.
+					// A request racing with cancel() can reach the consumer after the
+					// onDispose callback released what the consumer uses.
+					if (sink.isCancelled()) {
+						Operators.onErrorDropped(e, sink.currentContext());
+					}
+					else {
+						error(Operators.onOperatorError(e, sink.currentContext()));
+					}
+				}
+			});
 			return this;
 		}
 
