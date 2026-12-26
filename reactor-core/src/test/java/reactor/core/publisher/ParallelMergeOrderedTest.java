@@ -18,6 +18,7 @@ import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 
@@ -25,6 +26,93 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class ParallelMergeOrderedTest {
+
+	@Test
+	void propagatesRailError() {
+		RuntimeException boom = new RuntimeException("boom");
+
+		Flux.range(0, 3)
+		    .parallel(2)
+		    .doOnNext(i -> { throw boom; })
+		    .ordered(Comparator.naturalOrder())
+		    .as(StepVerifier::create)
+		    .expectErrorSatisfies(error -> assertThat(error).isSameAs(boom))
+		    .verify(Duration.ofSeconds(1));
+	}
+
+	@Test
+	void propagatesAsyncFlatMapErrorWhileAnotherRailIsIdle() {
+		RuntimeException boom = new RuntimeException("boom");
+
+		Flux.just(0)
+		    .concatWith(Flux.never())
+		    .delayElements(Duration.ofMillis(1))
+		    .parallel(2)
+		    .runOn(Schedulers.parallel())
+		    .<Integer>flatMap(i -> { throw boom; })
+		    .ordered(Comparator.naturalOrder())
+		    .as(StepVerifier::create)
+		    .expectErrorSatisfies(error -> assertThat(error).isSameAs(boom))
+		    .verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void cancelsOtherRailOnErrorWithoutDemand() {
+		TestPublisher<Integer> other = TestPublisher.create();
+		Flux<Integer> failing = Flux.error(new RuntimeException("boom"));
+
+		ParallelFlux.from(Flux.just(1, 2).concatWith(other.flux()), failing)
+		            .ordered(Comparator.naturalOrder())
+		            .as(flux -> StepVerifier.create(flux, 0))
+		            .expectErrorMessage("boom")
+		            .verifyThenAssertThat(Duration.ofSeconds(1))
+		            .hasDiscardedExactly(1, 2);
+
+		other.assertCancelled();
+	}
+
+	@Test
+	void doesNotDropDuplicateSourceError() {
+		RuntimeException boom = new RuntimeException("boom");
+
+		Flux.<Integer>error(boom)
+		    .parallel(4)
+		    .ordered(Comparator.naturalOrder())
+		    .as(StepVerifier::create)
+		    .expectErrorSatisfies(error -> assertThat(error).isSameAs(boom))
+		    .verifyThenAssertThat(Duration.ofSeconds(1))
+		    .hasNotDroppedErrors();
+	}
+
+	@Test
+	void dropsDistinctLateRailError() {
+		TestPublisher<Integer> first = TestPublisher.create();
+		TestPublisher<Integer> other = TestPublisher.createNoncompliant(TestPublisher.Violation.DEFER_CANCELLATION);
+		RuntimeException boom = new RuntimeException("boom");
+		RuntimeException late = new RuntimeException("boom");
+
+		ParallelFlux.from(first.flux(), other.flux())
+		            .ordered(Comparator.naturalOrder())
+		            .as(StepVerifier::create)
+		            .then(() -> {
+			            first.error(boom);
+			            other.assertCancelled();
+			            other.error(late);
+		            })
+		            .expectErrorSatisfies(error -> assertThat(error).isSameAs(boom))
+		            .verifyThenAssertThat(Duration.ofSeconds(1))
+		            .hasDroppedErrorsSatisfying(errors -> assertThat(errors).containsExactly(late));
+	}
+
+	@Test
+	void mergesRailsInOrder() {
+		ParallelFlux.from(Flux.just(1, 3, 5), Flux.just(0, 2, 4))
+		            .ordered(Comparator.naturalOrder())
+		            .as(StepVerifier::create)
+		            .expectNext(0, 1, 2, 3, 4, 5)
+		            .expectComplete()
+		            .verify(Duration.ofSeconds(1));
+	}
 
 	// see https://github.com/reactor/reactor-core/issues/1958
 	@Test
