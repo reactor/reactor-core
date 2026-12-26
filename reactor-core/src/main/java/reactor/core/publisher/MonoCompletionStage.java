@@ -31,10 +31,10 @@ import reactor.util.context.Context;
 final class MonoCompletionStage<T> extends Mono<T>
         implements Scannable {
 
-    final CompletionStage<? extends T> future;
+    final CompletionStage<? extends @Nullable T> future;
     final boolean suppressCancellation;
 
-    MonoCompletionStage(CompletionStage<? extends T> future, boolean suppressCancellation) {
+    MonoCompletionStage(CompletionStage<? extends @Nullable T> future, boolean suppressCancellation) {
         this.future = Objects.requireNonNull(future, "future");
         this.suppressCancellation = suppressCancellation;
     }
@@ -54,11 +54,11 @@ final class MonoCompletionStage<T> extends Mono<T>
     }
 
     static class MonoCompletionStageSubscription<T> implements InnerProducer<T>,
-                                                               BiFunction<T, Throwable, Void> {
+                                                               BiFunction<@Nullable T, @Nullable Throwable, @Nullable Void> {
 
-        final CoreSubscriber<? super T>    actual;
-        final CompletionStage<? extends T> future;
-        final boolean                      suppressCancellation;
+        final CoreSubscriber<? super T> actual;
+        final CompletionStage<? extends @Nullable T> future;
+        final boolean suppressCancellation;
 
         volatile int requestedOnce;
         @SuppressWarnings("rawtypes")
@@ -67,7 +67,8 @@ final class MonoCompletionStage<T> extends Mono<T>
 
         volatile boolean cancelled;
 
-        MonoCompletionStageSubscription(CoreSubscriber<? super T> actual, CompletionStage<? extends T> future, boolean suppressCancellation) {
+        MonoCompletionStageSubscription(CoreSubscriber<? super T> actual,
+                CompletionStage<? extends @Nullable T> future, boolean suppressCancellation) {
             this.actual = actual;
             this.future = future;
             this.suppressCancellation = suppressCancellation;
@@ -79,7 +80,7 @@ final class MonoCompletionStage<T> extends Mono<T>
         }
 
         @Override
-        public Void apply(@Nullable T value, @Nullable Throwable e) {
+        public @Nullable Void apply(@Nullable T value, @Nullable Throwable e) {
             final CoreSubscriber<? super T> actual = this.actual;
 
             if (this.cancelled) {
@@ -138,7 +139,7 @@ final class MonoCompletionStage<T> extends Mono<T>
         public void cancel() {
             this.cancelled = true;
 
-            final CompletionStage<? extends T> future = this.future;
+            final CompletionStage<? extends @Nullable T> future = this.future;
             if (!suppressCancellation && future instanceof Future) {
 	            try {
                     //noinspection unchecked

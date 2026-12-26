@@ -12,6 +12,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.assertj.core.api.Assertions;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Subscription;
@@ -223,6 +224,44 @@ MonoCompletionStageTest {
 
 			assertThat(future).isCancelled();
 		}
+	}
+
+	@Test
+	void roundTripThroughFutureWithValue() {
+		CompletableFuture<@Nullable String> future = Mono.just("value").toFuture();
+		Mono<String> result = Mono.fromFuture(future);
+
+		StepVerifier.create(result).expectNext("value").verifyComplete();
+	}
+
+	@Test
+	void roundTripThroughFutureWhenEmpty() {
+		CompletableFuture<@Nullable String> future = Mono.<String>empty().toFuture();
+		Mono<String> result = Mono.fromFuture(future);
+
+		StepVerifier.create(result).verifyComplete();
+	}
+
+	@Test
+	void nullableCompletionStageWithValue() {
+		CompletionStage<@Nullable String> stage = CompletableFuture.completedFuture("value");
+		Mono<String> direct = Mono.fromCompletionStage(stage);
+		Mono<String> supplied = Mono.fromCompletionStage(() -> stage);
+
+		StepVerifier.create(direct).expectNext("value").verifyComplete();
+		StepVerifier.create(supplied).expectNext("value").verifyComplete();
+	}
+
+	@Test
+	void nullCompletionIsEmptyAcrossFutureAndStageAdapters() {
+		CompletableFuture<@Nullable String> future = CompletableFuture.completedFuture(null);
+		CompletionStage<@Nullable String> stage = future;
+
+		StepVerifier.create(Mono.fromFuture(future, true)).verifyComplete();
+		StepVerifier.create(Mono.fromFuture(() -> future)).verifyComplete();
+		StepVerifier.create(Mono.fromFuture(() -> future, true)).verifyComplete();
+		StepVerifier.create(Mono.fromCompletionStage(stage)).verifyComplete();
+		StepVerifier.create(Mono.fromCompletionStage(() -> stage)).verifyComplete();
 	}
 
 	@Test
