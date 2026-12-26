@@ -11,9 +11,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -25,6 +28,41 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class ParallelMergeOrderedTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = {true, false})
+	void railFailureTerminatesOrderedMerge(boolean fuseable) {
+		IllegalStateException failure = new IllegalStateException("rail failure");
+		Flux<Integer> source = Flux.range(0, 3);
+		if (!fuseable) {
+			source = source.hide();
+		}
+
+		Flux<Integer> ordered = source.parallel(2)
+				.doOnNext(value -> {
+					throw failure;
+				})
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered, 0)
+				.expectErrorMatches(error -> error == failure)
+				.verify(Duration.ofSeconds(1));
+	}
+
+	@Test
+	void railFailureCancelsOtherRails() {
+		IllegalStateException failure = new IllegalStateException("rail failure");
+		AtomicBoolean cancelled = new AtomicBoolean();
+		Flux<Integer> waitingRail = Flux.<Integer>never().doOnCancel(() -> cancelled.set(true));
+
+		Flux<Integer> ordered = ParallelFlux.from(waitingRail, Flux.<Integer>error(failure))
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered)
+				.expectErrorMatches(error -> error == failure)
+				.verify(Duration.ofSeconds(1));
+		assertThat(cancelled.get()).isTrue();
+	}
 
 	// see https://github.com/reactor/reactor-core/issues/1958
 	@Test
