@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import org.jspecify.annotations.Nullable;
@@ -125,6 +126,8 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		boolean done;
 
+		@Nullable AtomicReference<@Nullable Throwable> firstRailError;
+
 		volatile @Nullable Throwable error;
 
 		static final AtomicReferenceFieldUpdater<MergeOrderedMainProducer, @Nullable Throwable> ERROR =
@@ -165,6 +168,12 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			this.values = new Object[n];
 		}
 
+		void subscribe(ParallelFlux<? extends T> source) {
+			// ParallelSource broadcasts the same error to every rail, even after ERROR is terminated.
+			firstRailError = new AtomicReference<>();
+			source.subscribe(subscribers);
+		}
+
 		void subscribe(Publisher<? extends T>[] sources) {
 			if (sources.length != subscribers.length) {
 				throw new IllegalArgumentException("must subscribe with " + subscribers.length + " sources");
@@ -202,6 +211,11 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 		void onInnerError(MergeOrderedInnerSubscriber<T> inner, Throwable ex) {
 			Throwable e = Operators.onNextInnerError(ex, actual().currentContext(), this);
 			if (e != null) {
+				AtomicReference<@Nullable Throwable> first = firstRailError;
+				if (first != null && !first.compareAndSet(null, e) && first.get() == e) {
+					inner.done = true;
+					return;
+				}
 				if (Exceptions.addThrowable(ERROR, this, e)) {
 					if (!delayError) {
 						done = true;

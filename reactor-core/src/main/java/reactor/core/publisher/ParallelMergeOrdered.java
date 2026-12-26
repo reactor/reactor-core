@@ -52,9 +52,10 @@ final class ParallelMergeOrdered<T> extends Flux<T> implements Scannable {
 
 	@Override
 	public void subscribe(CoreSubscriber<? super T> actual) {
+		// A failing rail can cancel the shared source, leaving the other rails without a terminal signal.
 		FluxMergeComparing.MergeOrderedMainProducer<T>
-				main = new FluxMergeComparing.MergeOrderedMainProducer<>(actual, valueComparator, prefetch, source.parallelism(), true, true);
+				main = new FluxMergeComparing.MergeOrderedMainProducer<>(actual, valueComparator, prefetch, source.parallelism(), false, true);
 		actual.onSubscribe(main);
-		source.subscribe(main.subscribers);
+		main.subscribe(source);
 	}
 }
