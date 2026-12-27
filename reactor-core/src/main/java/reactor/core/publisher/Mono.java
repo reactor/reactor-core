@@ -528,7 +528,7 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @param <T> type of the expected value
 	 * @return A {@link Mono}.
 	 */
-	public static <T> Mono<T> fromCompletionStage(CompletionStage<? extends T> completionStage) {
+	public static <T> Mono<T> fromCompletionStage(CompletionStage<? extends @Nullable T> completionStage) {
 		return onAssembly(new MonoCompletionStage<>(completionStage, false));
 	}
 
@@ -548,8 +548,8 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @param <T> type of the expected value
 	 * @return A {@link Mono}.
 	 */
-	public static <T> Mono<T> fromCompletionStage(Supplier<? extends CompletionStage<? extends T>> stageSupplier) {
-		return defer(() -> onAssembly(new MonoCompletionStage<>(stageSupplier.get(), false)));
+	public static <T> Mono<T> fromCompletionStage(Supplier<? extends CompletionStage<? extends @Nullable T>> stageSupplier) {
+		return defer(() -> onAssembly(new MonoCompletionStage<T>(stageSupplier.get(), false)));
 	}
 
 	/**
@@ -609,7 +609,7 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @return A {@link Mono}.
 	 * @see #fromCompletionStage(CompletionStage) fromCompletionStage for a generalization
 	 */
-	public static <T> Mono<T> fromFuture(CompletableFuture<? extends T> future) {
+	public static <T> Mono<T> fromFuture(CompletableFuture<? extends @Nullable T> future) {
 		return fromFuture(future, false);
 	}
 
@@ -627,7 +627,7 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @param <T> type of the expected value
 	 * @return A {@link Mono}.
 	 */
-	public static <T> Mono<T> fromFuture(CompletableFuture<? extends T> future, boolean suppressCancel) {
+	public static <T> Mono<T> fromFuture(CompletableFuture<? extends @Nullable T> future, boolean suppressCancel) {
 		return onAssembly(new MonoCompletionStage<>(future, suppressCancel));
 	}
 
@@ -645,7 +645,7 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @return A {@link Mono}.
 	 * @see #fromCompletionStage(Supplier) fromCompletionStage for a generalization
 	 */
-	public static <T> Mono<T> fromFuture(Supplier<? extends CompletableFuture<? extends T>> futureSupplier) {
+	public static <T> Mono<T> fromFuture(Supplier<? extends CompletableFuture<? extends @Nullable T>> futureSupplier) {
 		return fromFuture(futureSupplier, false);
 	}
 
@@ -666,8 +666,9 @@ public abstract class Mono<T> implements CorePublisher<T> {
 	 * @return A {@link Mono}.
 	 * @see #fromCompletionStage(Supplier) fromCompletionStage for a generalization
 	 */
-	public static <T> Mono<T> fromFuture(Supplier<? extends CompletableFuture<? extends T>> futureSupplier, boolean suppressCancel) {
-		return defer(() -> onAssembly(new MonoCompletionStage<>(futureSupplier.get(), suppressCancel)));
+	public static <T> Mono<T> fromFuture(Supplier<? extends CompletableFuture<? extends @Nullable T>> futureSupplier,
+			boolean suppressCancel) {
+		return defer(() -> onAssembly(new MonoCompletionStage<T>(futureSupplier.get(), suppressCancel)));
 	}
 
 	/**
