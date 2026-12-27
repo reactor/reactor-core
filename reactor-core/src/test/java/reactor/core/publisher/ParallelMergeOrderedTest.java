@@ -21,6 +21,7 @@ import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 
@@ -62,6 +63,116 @@ class ParallelMergeOrderedTest {
 				.expectErrorMatches(error -> error == failure)
 				.verify(Duration.ofSeconds(1));
 		assertThat(cancelled.get()).isTrue();
+	}
+
+	@Test
+	void delayedFlatMapFailureTerminatesWithAnIdleRail() {
+		IllegalStateException failure = new IllegalStateException("rail failure");
+		Flux<Integer> ordered = Flux.just(1)
+				.concatWith(Flux.never())
+				.delayElements(Duration.ofMillis(10))
+				.parallel(2)
+				.runOn(Schedulers.parallel())
+				.<Integer>flatMap(value -> {
+					throw failure;
+				})
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered)
+				.expectErrorMatches(error -> error == failure)
+				.verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void railFailureDiscardsPrefetchedValuesWithoutDemand() {
+		IllegalStateException failure = new IllegalStateException("rail failure");
+		Flux<Integer> buffered = Flux.just(1, 2);
+		Flux<Integer> ordered = ParallelFlux.from(buffered, Flux.<Integer>error(failure))
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered, 0)
+				.expectErrorMatches(error -> error == failure)
+				.verifyThenAssertThat(Duration.ofSeconds(1))
+				.hasDiscardedExactly(1, 2);
+	}
+
+	@Test
+	void sharedSourceFailureIsReportedOnceWithoutDemand() {
+		IllegalStateException failure = new IllegalStateException("source failure");
+		Flux<Integer> ordered = Flux.<Integer>error(failure)
+				.parallel(4)
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered, 0)
+				.expectErrorMatches(error -> error == failure)
+				.verifyThenAssertThat(Duration.ofSeconds(1))
+				.hasNotDroppedErrors();
+	}
+
+	@Test
+	void sharedSourceFailureDuringDrainKeepsOriginalError() {
+		TestPublisher<Integer> source = TestPublisher.create();
+		IllegalStateException failure = new IllegalStateException("source failure");
+		Flux<Integer> ordered = source.flux()
+				.parallel(2)
+				.ordered(Comparator.naturalOrder())
+				.doOnNext(value -> source.error(failure));
+
+		StepVerifier.create(ordered, 0)
+				// Buffer both values so the request starts the merge drain outside the source drain.
+				.then(() -> source.next(1, 2))
+				.thenRequest(1)
+				.expectNext(1)
+				.expectErrorMatches(error -> error == failure)
+				.verifyThenAssertThat(Duration.ofSeconds(1))
+				.hasNotDroppedErrors()
+				.hasDiscardedExactly(2);
+	}
+
+	@Test
+	void distinctRailFailuresDuringDrainDeliverOnlyTheFirst() {
+		TestPublisher<Integer> left = TestPublisher.create();
+		TestPublisher<Integer> right = TestPublisher.create();
+		IllegalStateException first = new IllegalStateException("left");
+		IllegalStateException second = new IllegalStateException("right");
+		Flux<Integer> ordered = ParallelFlux.from(left.flux(), right.flux())
+				.ordered(Comparator.naturalOrder())
+				.doOnNext(value -> {
+					left.error(first);
+					right.error(second);
+				});
+
+		StepVerifier.create(ordered, 0)
+				.then(() -> {
+					left.next(1);
+					right.next(2);
+				})
+				.thenRequest(1)
+				.expectNext(1)
+				.expectErrorMatches(error -> error == first)
+				.verifyThenAssertThat(Duration.ofSeconds(1))
+				.hasDroppedErrorsSatisfying(errors -> assertThat(errors).containsExactly(second))
+				.hasDiscardedExactly(2);
+	}
+
+	@Test
+	void distinctFailureAfterCancellationIsDropped() {
+		TestPublisher<Integer> left = TestPublisher.create();
+		TestPublisher<Integer> right = TestPublisher.createNoncompliant(TestPublisher.Violation.DEFER_CANCELLATION);
+		IllegalStateException first = new IllegalStateException("failure");
+		IllegalStateException second = new IllegalStateException("failure");
+		Flux<Integer> ordered = ParallelFlux.from(left.flux(), right.flux())
+				.ordered(Comparator.naturalOrder());
+
+		StepVerifier.create(ordered)
+				.then(() -> {
+					left.error(first);
+					right.assertCancelled();
+					right.error(second);
+				})
+				.expectErrorMatches(error -> error == first)
+				.verifyThenAssertThat(Duration.ofSeconds(1))
+				.hasDroppedErrorsSatisfying(errors -> assertThat(errors).containsExactly(second));
 	}
 
 	// see https://github.com/reactor/reactor-core/issues/1958

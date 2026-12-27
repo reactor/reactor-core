@@ -112,6 +112,10 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 	}
 
 
+	enum ErrorMode {
+		IMMEDIATE, DELAYED, FIRST_RAIL_ERROR
+	}
+
 	static final class MergeOrderedMainProducer<T> implements InnerProducer<T> {
 
 		static final Object DONE = new Object();
@@ -120,7 +124,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 		final MergeOrderedInnerSubscriber<T>[] subscribers;
 		final Comparator<? super T> comparator;
 		final @Nullable Object[] values;
-		final boolean delayError;
+		final ErrorMode errorMode;
 		final boolean waitForAllSources;
 
 		boolean done;
@@ -149,9 +153,15 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		MergeOrderedMainProducer(CoreSubscriber<? super T> actual,
 				Comparator<? super T> comparator, int prefetch, int n, boolean delayError, boolean waitForAllSources) {
+			this(actual, comparator, prefetch, n,
+					delayError ? ErrorMode.DELAYED : ErrorMode.IMMEDIATE, waitForAllSources);
+		}
+
+		MergeOrderedMainProducer(CoreSubscriber<? super T> actual,
+				Comparator<? super T> comparator, int prefetch, int n, ErrorMode errorMode, boolean waitForAllSources) {
 			this.actual = actual;
 			this.comparator = comparator;
-			this.delayError = delayError;
+			this.errorMode = errorMode;
 			this.waitForAllSources = waitForAllSources;
 
 			@SuppressWarnings("unchecked")
@@ -202,8 +212,12 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 		void onInnerError(MergeOrderedInnerSubscriber<T> inner, Throwable ex) {
 			Throwable e = Operators.onNextInnerError(ex, actual().currentContext(), this);
 			if (e != null) {
-				if (Exceptions.addThrowable(ERROR, this, e)) {
-					if (!delayError) {
+				// ParallelSource can signal the same failure to every rail, even during a drain.
+				boolean railMode = errorMode == ErrorMode.FIRST_RAIL_ERROR;
+				boolean accepted = railMode ? ERROR.compareAndSet(this, null, e)
+						: Exceptions.addThrowable(ERROR, this, e);
+				if (accepted) {
+					if (errorMode != ErrorMode.DELAYED) {
 						done = true;
 					}
 					inner.done = true;
@@ -211,7 +225,9 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				}
 				else {
 					inner.done = true;
-					Operators.onErrorDropped(e, actual.currentContext());
+					if (!railMode || error != e) {
+						Operators.onErrorDropped(e, actual.currentContext());
+					}
 				}
 			}
 			else {
@@ -339,7 +355,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				return false;
 			}
 			
-			if (delayError) {
+			if (errorMode == ErrorMode.DELAYED) {
 				Throwable e = error;
 				if (e != null && e != Exceptions.TERMINATED) {
 					e = Exceptions.terminate(ERROR, this);
@@ -352,7 +368,10 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			else {
 				Throwable e = error;
 				if (e != null && e != Exceptions.TERMINATED) {
-					e = Exceptions.terminate(ERROR, this);
+					// Keep the original failure for identity checks on later rails.
+					if (errorMode != ErrorMode.FIRST_RAIL_ERROR) {
+						e = Exceptions.terminate(ERROR, this);
+					}
 					cancel();
 					discardData();
 					a.onError(e);
@@ -382,7 +401,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			if (key == Attr.ACTUAL) return actual;
 			if (key == Attr.CANCELLED) return this.cancelled > 0;
 			if (key == Attr.ERROR) return this.error;
-			if (key == Attr.DELAY_ERROR) return delayError;
+			if (key == Attr.DELAY_ERROR) return errorMode == ErrorMode.DELAYED;
 			if (key == Attr.REQUESTED_FROM_DOWNSTREAM) return requested - emitted;
 			if (key == Attr.RUN_STYLE) return Attr.RunStyle.SYNC;
 

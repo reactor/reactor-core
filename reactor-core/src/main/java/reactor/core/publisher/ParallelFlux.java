@@ -744,8 +744,8 @@ public abstract class ParallelFlux<T> implements CorePublisher<T> {
 	 * provided {@link Comparator}, picking the smallest of all rails. The result is
 	 * exposed back as a {@link Flux}.
 	 * <p>
-	 * A rail error terminates the merge and cancels the rails. This version uses a
-	 * default prefetch of {@link Queues#SMALL_BUFFER_SIZE}.
+	 * A rail error terminates the merge and cancels the rails. Buffered values may be discarded.
+	 * This version uses a default prefetch of {@link Queues#SMALL_BUFFER_SIZE}.
 	 *
 	 * @param comparator the comparator to choose the smallest value available from all rails
 	 * @return the new Flux instance
@@ -761,7 +761,7 @@ public abstract class ParallelFlux<T> implements CorePublisher<T> {
 	 * provided {@link Comparator}, picking the smallest of all rails. The result is
 	 * exposed back as a {@link Flux}.
 	 * <p>
-	 * A rail error terminates the merge and cancels the rails.
+	 * A rail error terminates the merge and cancels the rails. Buffered values may be discarded.
 	 *
 	 * @param comparator the comparator to choose the smallest value available from all rails
 	 * @param prefetch the prefetch to use
