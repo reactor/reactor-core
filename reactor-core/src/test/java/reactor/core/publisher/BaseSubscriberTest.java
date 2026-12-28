@@ -72,6 +72,28 @@ public class BaseSubscriberTest {
 	}
 
 	@Test
+	public void secondSubscriptionIsCancelledAndFirstRemains() {
+		AtomicInteger firstCancelled = new AtomicInteger(0);
+		AtomicInteger secondCancelled = new AtomicInteger(0);
+		BaseSubscriber<Integer> subscriber = new BaseSubscriber<Integer>() {
+		};
+
+		Flux.<Integer>never()
+		    .doOnCancel(firstCancelled::incrementAndGet)
+		    .subscribe(subscriber);
+		Flux.<Integer>never()
+		    .doOnCancel(secondCancelled::incrementAndGet)
+		    .subscribe(subscriber);
+
+		assertThat(firstCancelled).hasValue(0);
+		assertThat(secondCancelled).hasValue(1);
+		assertThat(subscriber.isDisposed()).isFalse();
+
+		subscriber.dispose();
+		assertThat(firstCancelled).hasValue(1);
+	}
+
+	@Test
 	@TestLoggerExtension.Redirect
 	void onErrorCallbackNotImplemented(TestLogger testLogger) {
 		Flux<String> flux = Flux.error(new IllegalStateException());

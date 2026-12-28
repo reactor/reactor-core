@@ -138,8 +138,9 @@ There is an additional `subscribe` method that is more generic and takes a full-
 such a `Subscriber`, we provide an extendable class called `BaseSubscriber`.
 
 WARNING: Instances of `BaseSubscriber` (or subclasses of it) are *single-use*,
-meaning that a `BaseSubscriber` cancels its subscription to the first `Publisher` if it
-is subscribed to a second `Publisher`.
+meaning that if a `BaseSubscriber` is subscribed to a second `Publisher`, the subscription
+to the second `Publisher` is cancelled and the subscription to the first `Publisher`
+remains in effect.
 That is because using an instance twice would violate the Reactive Streams rule that
 the `onNext` method of a `Subscriber` must not be called in parallel.
 As a result, anonymous implementations are fine only if they are declared directly within
